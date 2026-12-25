@@ -18,38 +18,49 @@ using TransactFn = jboolean (*)(JNIEnv*, jobject, jint, jobject, jobject, jint);
 TransactFn g_orig_transact = nullptr;
 CompanionConfig g_cfg{};
 
+constexpr jint kFlagOneway = 1; // IBinder.FLAG_ONEWAY
+
 enum SvcKind : uint8_t {
-    kSvcUnknown = 0,
-    kSvcOther = 1,
-    kSvcUserMgr = 2,
-    kSvcLauncherApps = 3,
+    kSvcOther = 0,
+    kSvcUserMgr = 1u << 0,
+    kSvcLauncherApps = 1u << 1,
 };
 
-constexpr size_t kCacheBuckets = 32;
-constexpr size_t kCacheWays = 4;
-
-struct BinderSlot {
-    jlong native_ptr;
-    jweak weak_obj;
-    SvcKind kind;
+// "user" and "launcherapps" are process-wide singletons in ServiceManager. BinderProxy.getInstance()
+// hands out one Java object per remote binder for as long as that object is strongly reachable, so
+// pinning both proxies with a global ref turns "which service is this call for" into two
+// IsSameObject() checks: no remote getInterfaceDescriptor() IPC, no lock, no per-proxy cache.
+struct ServiceRef {
+    const char* name;
+    jobject proxy; // global ref, published once
+    int attempts;
 };
 
-BinderSlot g_cache[kCacheBuckets][kCacheWays]{};
-uint8_t g_cache_rr[kCacheBuckets]{};
-pthread_rwlock_t g_cache_rw = PTHREAD_RWLOCK_INITIALIZER;
+ServiceRef g_svc_um{"user", nullptr, 0};
+ServiceRef g_svc_la{"launcherapps", nullptr, 0};
+constexpr int kMaxResolveAttempts = 16;
+
+constexpr int kTxTableSize = 256;
+uint8_t g_tx_targets[kTxTableSize]{}; // transaction code -> SvcKind bits that care about it
+
 pthread_mutex_t g_init_mu = PTHREAD_MUTEX_INITIALIZER;
 pthread_key_t g_reentry_key{};
 bool g_reentry_key_ready = false;
+
+// Marks "this thread is inside our own setup code". JNI init and ServiceManager lookups issue
+// binder calls of their own, which re-enter the hook and must go straight through.
+struct ReentrancyGuard {
+    ReentrancyGuard() { pthread_setspecific(g_reentry_key, reinterpret_cast<void*>(1)); }
+    ~ReentrancyGuard() { pthread_setspecific(g_reentry_key, nullptr); }
+    static bool active() { return pthread_getspecific(g_reentry_key) != nullptr; }
+};
 
 struct JniCache {
     bool tried = false;
     bool valid = false;
 
-    jfieldID fid_bp_native_data = nullptr;
-    jmethodID mid_bp_get_desc = nullptr;
-
-    jclass cls_system = nullptr;
-    jmethodID mid_sys_id_hash = nullptr;
+    jclass cls_service_manager = nullptr;
+    jmethodID mid_sm_get_service = nullptr;
 
     jmethodID mid_parcel_data_pos = nullptr;
     jmethodID mid_parcel_set_pos = nullptr;
@@ -106,8 +117,7 @@ struct JniCache {
     int tx_la_get_launcher_user_info = -1;
     int tx_la_is_pkg_enabled = -1;
 
-    int min_tx = 0x7fffffff;
-    int max_tx = -1;
+    int tx_target_count = 0;
 };
 
 JniCache g_jni{};
@@ -175,16 +185,15 @@ jobject load_creator(JNIEnv* env, const char* cls_name, jclass* out_cls = nullpt
     return g_cr;
 }
 
-int read_static_tx(JNIEnv* env, jclass cls, const char* field, int& min_tx, int& max_tx) {
+int read_static_tx(JNIEnv* env, jclass cls, const char* field, SvcKind kind) {
     if (!cls) return -1;
     jfieldID fid = env->GetStaticFieldID(cls, field, "I");
     if (clear_exc(env) || !fid) return -1;
     jint val = env->GetStaticIntField(cls, fid);
     if (clear_exc(env)) return -1;
-    if (val > 0) {
-        if (val < min_tx) min_tx = val;
-        if (val > max_tx) max_tx = val;
-    }
+    if (val <= 0 || val >= kTxTableSize) return -1;
+    g_tx_targets[val] |= kind;
+    ++g_jni.tx_target_count;
     return static_cast<int>(val);
 }
 
@@ -192,6 +201,8 @@ bool ensure_jni_init(JNIEnv* env) {
     if (__atomic_load_n(&g_jni.tried, __ATOMIC_ACQUIRE)) {
         return g_jni.valid;
     }
+    if (ReentrancyGuard::active()) return false;
+    ReentrancyGuard guard;
     pthread_mutex_lock(&g_init_mu);
     if (g_jni.tried) {
         bool ok = g_jni.valid;
@@ -199,17 +210,9 @@ bool ensure_jni_init(JNIEnv* env) {
         return ok;
     }
 
-    jclass cls_bp = env->FindClass("android/os/BinderProxy");
-    if (!clear_exc(env) && cls_bp) {
-        g_jni.fid_bp_native_data = get_fid(env, cls_bp, "mNativeData", "J");
-        g_jni.mid_bp_get_desc = get_mid(env, cls_bp, "getInterfaceDescriptor", "()Ljava/lang/String;");
-        env->DeleteLocalRef(cls_bp);
-    }
-    g_jni.cls_system = make_global_cls(env, "java/lang/System");
-    if (g_jni.cls_system) {
-        g_jni.mid_sys_id_hash =
-            get_smid(env, g_jni.cls_system, "identityHashCode", "(Ljava/lang/Object;)I");
-    }
+    g_jni.cls_service_manager = make_global_cls(env, "android/os/ServiceManager");
+    g_jni.mid_sm_get_service = get_smid(env, g_jni.cls_service_manager, "getService",
+                                        "(Ljava/lang/String;)Landroid/os/IBinder;");
 
     jclass cls_parcel = env->FindClass("android/os/Parcel");
     if (!clear_exc(env) && cls_parcel) {
@@ -272,57 +275,55 @@ bool ensure_jni_init(JNIEnv* env) {
     jclass cls_um = env->FindClass("android/os/IUserManager$Stub");
     if (!clear_exc(env) && cls_um) {
         g_jni.tx_um_get_profile_ids =
-            read_static_tx(env, cls_um, "TRANSACTION_getProfileIds", g_jni.min_tx, g_jni.max_tx);
-        g_jni.tx_um_get_profile_ids_ex = read_static_tx(
-            env, cls_um, "TRANSACTION_getProfileIdsExcludingHidden", g_jni.min_tx, g_jni.max_tx);
+            read_static_tx(env, cls_um, "TRANSACTION_getProfileIds", kSvcUserMgr);
+        g_jni.tx_um_get_profile_ids_ex =
+            read_static_tx(env, cls_um, "TRANSACTION_getProfileIdsExcludingHidden", kSvcUserMgr);
         g_jni.tx_um_get_profiles =
-            read_static_tx(env, cls_um, "TRANSACTION_getProfiles", g_jni.min_tx, g_jni.max_tx);
-        g_jni.tx_um_get_users =
-            read_static_tx(env, cls_um, "TRANSACTION_getUsers", g_jni.min_tx, g_jni.max_tx);
-        g_jni.tx_um_get_profile_parent_id = read_static_tx(
-            env, cls_um, "TRANSACTION_getProfileParentId", g_jni.min_tx, g_jni.max_tx);
+            read_static_tx(env, cls_um, "TRANSACTION_getProfiles", kSvcUserMgr);
+        g_jni.tx_um_get_users = read_static_tx(env, cls_um, "TRANSACTION_getUsers", kSvcUserMgr);
+        g_jni.tx_um_get_profile_parent_id =
+            read_static_tx(env, cls_um, "TRANSACTION_getProfileParentId", kSvcUserMgr);
         g_jni.tx_um_get_profile_parent =
-            read_static_tx(env, cls_um, "TRANSACTION_getProfileParent", g_jni.min_tx, g_jni.max_tx);
-        g_jni.tx_um_is_same_profile_group = read_static_tx(
-            env, cls_um, "TRANSACTION_isSameProfileGroup", g_jni.min_tx, g_jni.max_tx);
+            read_static_tx(env, cls_um, "TRANSACTION_getProfileParent", kSvcUserMgr);
+        g_jni.tx_um_is_same_profile_group =
+            read_static_tx(env, cls_um, "TRANSACTION_isSameProfileGroup", kSvcUserMgr);
         g_jni.tx_um_get_user_info =
-            read_static_tx(env, cls_um, "TRANSACTION_getUserInfo", g_jni.min_tx, g_jni.max_tx);
-        g_jni.tx_um_is_quiet_mode = read_static_tx(
-            env, cls_um, "TRANSACTION_isQuietModeEnabled", g_jni.min_tx, g_jni.max_tx);
+            read_static_tx(env, cls_um, "TRANSACTION_getUserInfo", kSvcUserMgr);
+        g_jni.tx_um_is_quiet_mode =
+            read_static_tx(env, cls_um, "TRANSACTION_isQuietModeEnabled", kSvcUserMgr);
         g_jni.tx_um_get_profile_type =
-            read_static_tx(env, cls_um, "TRANSACTION_getProfileType", g_jni.min_tx, g_jni.max_tx);
-        g_jni.tx_um_get_icon_badge = read_static_tx(
-            env, cls_um, "TRANSACTION_getUserIconBadgeResId", g_jni.min_tx, g_jni.max_tx);
+            read_static_tx(env, cls_um, "TRANSACTION_getProfileType", kSvcUserMgr);
+        g_jni.tx_um_get_icon_badge =
+            read_static_tx(env, cls_um, "TRANSACTION_getUserIconBadgeResId", kSvcUserMgr);
         g_jni.tx_um_get_badge =
-            read_static_tx(env, cls_um, "TRANSACTION_getUserBadgeResId", g_jni.min_tx, g_jni.max_tx);
-        g_jni.tx_um_get_statusbar_icon = read_static_tx(
-            env, cls_um, "TRANSACTION_getUserStatusBarIconResId", g_jni.min_tx, g_jni.max_tx);
-        g_jni.tx_um_has_badge =
-            read_static_tx(env, cls_um, "TRANSACTION_hasBadge", g_jni.min_tx, g_jni.max_tx);
+            read_static_tx(env, cls_um, "TRANSACTION_getUserBadgeResId", kSvcUserMgr);
+        g_jni.tx_um_get_statusbar_icon =
+            read_static_tx(env, cls_um, "TRANSACTION_getUserStatusBarIconResId", kSvcUserMgr);
+        g_jni.tx_um_has_badge = read_static_tx(env, cls_um, "TRANSACTION_hasBadge", kSvcUserMgr);
         env->DeleteLocalRef(cls_um);
     }
 
     jclass cls_la = env->FindClass("android/content/pm/ILauncherApps$Stub");
     if (!clear_exc(env) && cls_la) {
         g_jni.tx_la_get_user_profiles =
-            read_static_tx(env, cls_la, "TRANSACTION_getUserProfiles", g_jni.min_tx, g_jni.max_tx);
-        g_jni.tx_la_get_launcher_activities = read_static_tx(
-            env, cls_la, "TRANSACTION_getLauncherActivities", g_jni.min_tx, g_jni.max_tx);
-        g_jni.tx_la_get_launcher_user_info = read_static_tx(
-            env, cls_la, "TRANSACTION_getLauncherUserInfo", g_jni.min_tx, g_jni.max_tx);
+            read_static_tx(env, cls_la, "TRANSACTION_getUserProfiles", kSvcLauncherApps);
+        g_jni.tx_la_get_launcher_activities =
+            read_static_tx(env, cls_la, "TRANSACTION_getLauncherActivities", kSvcLauncherApps);
+        g_jni.tx_la_get_launcher_user_info =
+            read_static_tx(env, cls_la, "TRANSACTION_getLauncherUserInfo", kSvcLauncherApps);
         g_jni.tx_la_is_pkg_enabled =
-            read_static_tx(env, cls_la, "TRANSACTION_isPackageEnabled", g_jni.min_tx, g_jni.max_tx);
+            read_static_tx(env, cls_la, "TRANSACTION_isPackageEnabled", kSvcLauncherApps);
         env->DeleteLocalRef(cls_la);
     }
 
-    bool ok = g_jni.mid_bp_get_desc && g_jni.mid_parcel_data_pos && g_jni.mid_parcel_set_pos &&
+    bool ok = g_jni.mid_sm_get_service && g_jni.mid_parcel_data_pos && g_jni.mid_parcel_set_pos &&
               g_jni.mid_parcel_set_size && g_jni.mid_parcel_read_ex_code &&
               g_jni.mid_parcel_write_no_ex && g_jni.mid_parcel_create_int_arr &&
               g_jni.mid_parcel_write_int_arr && g_jni.mid_parcel_create_typed_list &&
               g_jni.mid_parcel_write_typed_list && g_jni.cls_array_list && g_jni.mid_list_ctor_cap &&
               g_jni.mid_list_size && g_jni.mid_list_get && g_jni.mid_list_add &&
               g_jni.obj_userinfo_creator && g_jni.fid_userinfo_id &&
-              g_jni.obj_userhandle_creator && g_jni.mid_uh_get_id && (g_jni.min_tx <= g_jni.max_tx);
+              g_jni.obj_userhandle_creator && g_jni.mid_uh_get_id && (g_jni.tx_target_count > 0);
 
     g_jni.valid = ok;
     __atomic_store_n(&g_jni.tried, true, __ATOMIC_RELEASE);
@@ -334,83 +335,43 @@ bool ensure_jni_init(JNIEnv* env) {
     return ok;
 }
 
-SvcKind classify_desc(const char* desc) {
-    if (!desc) return kSvcOther;
-    if (strcmp(desc, "android.os.IUserManager") == 0) return kSvcUserMgr;
-    if (strcmp(desc, "android.content.pm.ILauncherApps") == 0) return kSvcLauncherApps;
-    return kSvcOther;
+jobject service_proxy(JNIEnv* env, ServiceRef& svc) {
+    jobject cached = __atomic_load_n(&svc.proxy, __ATOMIC_ACQUIRE);
+    if (cached) return cached;
+    if (ReentrancyGuard::active()) return nullptr;
+    if (__atomic_load_n(&svc.attempts, __ATOMIC_RELAXED) >= kMaxResolveAttempts) return nullptr;
+    __atomic_fetch_add(&svc.attempts, 1, __ATOMIC_RELAXED);
+
+    ReentrancyGuard guard;
+    jstring name = env->NewStringUTF(svc.name);
+    if (clear_exc(env) || !name) return nullptr;
+    jobject local = env->CallStaticObjectMethod(g_jni.cls_service_manager, g_jni.mid_sm_get_service, name);
+    const bool failed = clear_exc(env);
+    env->DeleteLocalRef(name);
+    if (failed || !local) return nullptr;
+    jobject global = env->NewGlobalRef(local);
+    env->DeleteLocalRef(local);
+    if (!global) return nullptr;
+
+    jobject expected = nullptr;
+    if (!__atomic_compare_exchange_n(&svc.proxy, &expected, global, false, __ATOMIC_ACQ_REL,
+                                     __ATOMIC_ACQUIRE)) {
+        env->DeleteGlobalRef(global); // another thread published the same proxy first
+        return expected;
+    }
+    return global;
 }
 
-SvcKind classify_binder_proxy(JNIEnv* env, jobject thiz) {
-    jlong native_ptr = 0;
-    if (g_jni.fid_bp_native_data) {
-        native_ptr = env->GetLongField(thiz, g_jni.fid_bp_native_data);
-        if (clear_exc(env)) native_ptr = 0;
+SvcKind match_service(JNIEnv* env, jobject thiz, uint8_t wanted) {
+    if (wanted & kSvcUserMgr) {
+        jobject um = service_proxy(env, g_svc_um);
+        if (um && env->IsSameObject(thiz, um)) return kSvcUserMgr;
     }
-    if (native_ptr == 0 && g_jni.cls_system && g_jni.mid_sys_id_hash) {
-        native_ptr = static_cast<jlong>(
-            env->CallStaticIntMethod(g_jni.cls_system, g_jni.mid_sys_id_hash, thiz));
-        if (clear_exc(env)) native_ptr = 0;
+    if (wanted & kSvcLauncherApps) {
+        jobject la = service_proxy(env, g_svc_la);
+        if (la && env->IsSameObject(thiz, la)) return kSvcLauncherApps;
     }
-    if (native_ptr == 0) return kSvcOther;
-
-    const size_t bucket =
-        (static_cast<uint64_t>(native_ptr) ^ (static_cast<uint64_t>(native_ptr) >> 4)) &
-        (kCacheBuckets - 1);
-
-    pthread_rwlock_rdlock(&g_cache_rw);
-    for (size_t w = 0; w < kCacheWays; ++w) {
-        const BinderSlot& slot = g_cache[bucket][w];
-        if (slot.kind != kSvcUnknown && slot.native_ptr == native_ptr && slot.weak_obj &&
-            env->IsSameObject(thiz, slot.weak_obj)) {
-            SvcKind k = slot.kind;
-            pthread_rwlock_unlock(&g_cache_rw);
-            return k;
-        }
-    }
-    pthread_rwlock_unlock(&g_cache_rw);
-
-    auto jdesc = static_cast<jstring>(env->CallObjectMethod(thiz, g_jni.mid_bp_get_desc));
-    if (clear_exc(env)) {
-        if (jdesc) env->DeleteLocalRef(jdesc);
-        return kSvcOther;
-    }
-    SvcKind kind = kSvcOther;
-    if (jdesc) {
-        const char* desc = env->GetStringUTFChars(jdesc, nullptr);
-        if (desc) {
-            kind = classify_desc(desc);
-            env->ReleaseStringUTFChars(jdesc, desc);
-        }
-        clear_exc(env);
-        env->DeleteLocalRef(jdesc);
-    }
-
-    jweak new_weak = env->NewWeakGlobalRef(thiz);
-    clear_exc(env);
-    if (new_weak) {
-        jweak old_weak = nullptr;
-        pthread_rwlock_wrlock(&g_cache_rw);
-        size_t target_way = kCacheWays;
-        for (size_t w = 0; w < kCacheWays; ++w) {
-            if (g_cache[bucket][w].kind == kSvcUnknown ||
-                (g_cache[bucket][w].weak_obj &&
-                 env->IsSameObject(g_cache[bucket][w].weak_obj, nullptr))) {
-                target_way = w;
-                break;
-            }
-        }
-        if (target_way == kCacheWays) {
-            target_way = (g_cache_rr[bucket]++) & (kCacheWays - 1);
-        }
-        old_weak = g_cache[bucket][target_way].weak_obj;
-        g_cache[bucket][target_way].native_ptr = native_ptr;
-        g_cache[bucket][target_way].weak_obj = new_weak;
-        g_cache[bucket][target_way].kind = kind;
-        pthread_rwlock_unlock(&g_cache_rw);
-        if (old_weak) env->DeleteWeakGlobalRef(old_weak);
-    }
-    return kind;
+    return kSvcOther;
 }
 
 void restore_pos(JNIEnv* env, jobject p, jint pos) {
@@ -775,31 +736,18 @@ bool try_block_launcher_activities(JNIEnv* env, jobject data, jobject reply, jin
 
 jboolean hooked_transact_native(JNIEnv* env, jobject thiz, jint code, jobject data, jobject reply,
                                 jint flags) {
-    if (!thiz || !reply) {
+    // Every BinderProxy call in the process lands here: anything that is not one of our 18
+    // transaction codes must leave after plain integer checks.
+    if (!thiz || !data || !reply || (flags & kFlagOneway) != 0 || code <= 0 || code >= kTxTableSize ||
+        !ensure_jni_init(env)) {
         return g_orig_transact(env, thiz, code, data, reply, flags);
     }
-    if (g_reentry_key_ready && pthread_getspecific(g_reentry_key) != nullptr) {
-        return g_orig_transact(env, thiz, code, data, reply, flags);
-    }
-
-    struct ReentrancyGuard {
-        bool active;
-        explicit ReentrancyGuard() : active(g_reentry_key_ready) {
-            if (active) pthread_setspecific(g_reentry_key, reinterpret_cast<void*>(1));
-        }
-        ~ReentrancyGuard() {
-            if (active) pthread_setspecific(g_reentry_key, nullptr);
-        }
-    } guard;
-
-    if (!ensure_jni_init(env)) {
-        return g_orig_transact(env, thiz, code, data, reply, flags);
-    }
-    if (code < g_jni.min_tx || code > g_jni.max_tx) {
+    const uint8_t wanted = g_tx_targets[code];
+    if (wanted == 0) {
         return g_orig_transact(env, thiz, code, data, reply, flags);
     }
 
-    const SvcKind kind = classify_binder_proxy(env, thiz);
+    const SvcKind kind = match_service(env, thiz, wanted);
     if (kind == kSvcUserMgr) {
         const bool is_ids = (code == g_jni.tx_um_get_profile_ids || code == g_jni.tx_um_get_profile_ids_ex);
         const bool is_list = (code == g_jni.tx_um_get_profiles || code == g_jni.tx_um_get_users);
@@ -879,9 +827,11 @@ bool install_cloak_hook(zygisk::Api* api, JNIEnv* env, const CompanionConfig& cf
     if (!api || !env) return false;
     g_cfg = cfg;
     if (!g_reentry_key_ready) {
-        if (pthread_key_create(&g_reentry_key, nullptr) == 0) {
-            g_reentry_key_ready = true;
+        if (pthread_key_create(&g_reentry_key, nullptr) != 0) {
+            LOGE("pthread_key_create failed");
+            return false;
         }
+        g_reentry_key_ready = true;
     }
 
     JNINativeMethod methods[] = {
