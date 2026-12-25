@@ -1,0 +1,9 @@
+<resources>
+    <style name="Theme.PrivVault" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#4C8DFF</item>
+        <item name="colorOnPrimary">#FFFFFF</item>
+        <item name="android:windowBackground">#0E1015</item>
+        <item name="android:statusBarColor">#0E1015</item>
+        <item name="android:navigationBarColor">#0E1015</item>
+    </style>
+</resources>

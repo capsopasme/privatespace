@@ -1,0 +1,16 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp"
+    android:height="48dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Flat dark slate rounded card + neutral hardware tuning sliders (no lock/shield symbols) -->
+    <path
+        android:fillColor="#1F242D"
+        android:pathData="M5,2H19A3,3 0 0,1 22,5V19A3,3 0 0,1 19,22H5A3,3 0 0,1 2,19V5A3,3 0 0,1 5,2Z" />
+    <path
+        android:fillColor="#7C93B8"
+        android:pathData="M6,7.5H12V9H6V7.5M14.5,7.5H18V9H14.5V7.5M6,11.25H9.5V12.75H6V11.25M12,11.25H18V12.75H12V11.25M6,15H14V16.5H6V15M16.5,15H18V16.5H16.5V15Z" />
+    <path
+        android:fillColor="#CBD6E8"
+        android:pathData="M12.2,6.4H14.2V10.1H12.2V6.4M9.8,10.15H11.8V13.85H9.8V10.15M14.2,13.9H16.2V17.6H14.2V13.9Z" />
+</vector>

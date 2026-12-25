@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>SysCal</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="header-inner">
+      <div>
+        <div class="brand-title">SYSCAL</div>
+        <div class="brand-sub" id="subStatus">HyperOS 3 · Slot 11</div>
+      </div>
+      <span class="pill pill-muted" id="ceBadge">检测中</span>
+    </div>
+  </header>
+
+  <main class="main-content">
+    <section class="tab-panel active" id="tab-home">
+      <div class="section-label">容器状态</div>
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title" id="stateHeadline">等待读取状态...</div>
+            <div class="muted" id="stateDetail">-</div>
+          </div>
+          <button class="btn btn-primary btn-sm" id="btnRefresh">刷新</button>
+        </div>
+        <div class="chips" id="statusChips"></div>
+        <div class="action-row">
+          <button class="btn btn-primary btn-grow" id="btnOpenVault">打开控制台</button>
+          <button class="btn btn-secondary" id="btnUnlock">唤醒槽位</button>
+          <button class="btn btn-danger" id="btnLock">挂起槽位</button>
+        </div>
+      </div>
+
+      <div class="section-label">呼出触发与挂起策略</div>
+      <div class="card">
+        <div class="row">
+          <div class="row-text">
+            <div class="row-title">音量键同时长按呼出 (Vol+ / Vol-)</div>
+            <div class="muted">仅内核按键阻塞监听，息屏不触发，零唤醒</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="swVolChord" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="row">
+          <div class="row-text">
+            <div class="row-title">锁屏自动挂起并锁闭槽位</div>
+            <div class="muted">仅运行期间监听灭屏事件，挂起即释放</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="swLockScreen" />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="grid-2 field-gap">
+          <div class="field">
+            <label>灭屏延迟挂起 (秒)</label>
+            <input type="number" id="inputDelay" min="0" max="3600" class="mono-input" />
+          </div>
+          <div class="field">
+            <label>拨号快捷代码 (*#*#代码#*#*)</label>
+            <input type="text" id="inputCode" maxlength="16" class="mono-input" />
+          </div>
+        </div>
+
+        <div class="action-row">
+          <button class="btn btn-primary btn-grow" id="btnSavePolicy">保存策略</button>
+          <button class="btn btn-secondary" id="btnApplyRestrictions">应用隔离策略</button>
+        </div>
+      </div>
+
+      <div class="section-label">系统视图过滤 (NyaZygisk)</div>
+      <div class="card">
+        <div class="row">
+          <div class="row-text">
+            <div class="row-title">全局过滤 User 11 视图条目</div>
+            <div class="muted">不注入 system_server 与第三方/银行应用</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="swCloak" />
+            <span class="slider"></span>
+          </label>
+        </div>
+        <div class="row">
+          <div class="row-title">过滤 MIUI 桌面次级工作抽屉/徽标</div>
+          <label class="switch"><input type="checkbox" id="swCloakHome" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-title">过滤系统分享弹窗跨用户分页</div>
+          <label class="switch"><input type="checkbox" id="swCloakResolver" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-title">过滤包安装器多用户选项</div>
+          <label class="switch"><input type="checkbox" id="swCloakInstaller" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-title">隐藏状态栏公文包/通知角标</div>
+          <label class="switch"><input type="checkbox" id="swCloakSystemUI" /><span class="slider"></span></label>
+        </div>
+        <div class="row">
+          <div class="row-title">过滤手机管家/存储空间条目</div>
+          <label class="switch"><input type="checkbox" id="swCloakSecCenter" /><span class="slider"></span></label>
+        </div>
+        <div class="action-row">
+          <button class="btn btn-secondary btn-block" id="btnRestartHome">重载系统桌面以立即生效</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="tab-panel" id="tab-apps">
+      <div class="section-label-row">
+        <span class="section-label">容器内应用 (Slot 11)</span>
+        <button class="btn btn-ghost btn-sm" id="btnReloadApps">刷新列表</button>
+      </div>
+      <div class="card card-list" id="vaultAppsBox">
+        <div class="empty-state">加载中...</div>
+      </div>
+
+      <div class="section-label">从主系统克隆至 Slot 11 (User 0)</div>
+      <div class="card">
+        <input type="text" id="searchHost" class="mono-input" placeholder="过滤包名..." />
+      </div>
+      <div class="card card-list" id="hostAppsBox">
+        <div class="empty-state">加载中...</div>
+      </div>
+    </section>
+  </main>
+
+  <nav class="bottom-nav">
+    <button class="nav-btn active" data-tab="home">控制台</button>
+    <button class="nav-btn" data-tab="apps">实例管理</button>
+  </nav>
+
+  <script src="app.js"></script>
+</body>
+</html>
