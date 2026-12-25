@@ -2,9 +2,8 @@ package io.syscal.helper
 
 import android.content.Context
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.util.concurrent.TimeUnit
+import kotlin.concurrent.thread
 
 data class PrivStatus(
     val ok: Boolean,
@@ -70,26 +69,35 @@ object RootBridge {
                 "[ -x \"\$CTL\" ] || CTL=/data/adb/modules/privspace/bin/privctl; " +
                 "[ -x \"\$CTL\" ] || { echo '{\"ok\":false,\"error\":\"module_not_installed\"}'; exit 127; }; " +
                 "\"\$CTL\" $joined"
-        return try {
-            val pb = ProcessBuilder("su", "-c", fullCmd)
-            pb.redirectErrorStream(true)
-            val proc = pb.start()
-            val sb = StringBuilder()
-            BufferedReader(InputStreamReader(proc.inputStream)).use { br ->
-                var line: String?
-                while (br.readLine().also { line = it } != null) {
-                    if (sb.isNotEmpty()) sb.append('\n')
-                    sb.append(line)
+        val proc = try {
+            ProcessBuilder("su", "-c", fullCmd).redirectErrorStream(true).start()
+        } catch (_: Throwable) {
+            return -1 to "{\"ok\":false,\"error\":\"su_failed\"}"
+        }
+        // read() on the pipe cannot be interrupted, so it lives on its own thread and the deadline
+        // applies to waiting for that thread. On timeout the reader is unblocked by closing the pipe.
+        val out = StringBuffer()
+        val reader = thread(isDaemon = true, name = "ctl-out") {
+            try {
+                proc.inputStream.bufferedReader().use { br ->
+                    br.forEachLine { out.append(it).append('\n') }
                 }
+            } catch (_: Throwable) {}
+        }
+        return try {
+            reader.join(TimeUnit.SECONDS.toMillis(timeoutSec))
+            if (reader.isAlive || !proc.waitFor(1, TimeUnit.SECONDS)) {
+                -1 to "{\"ok\":false,\"error\":\"timeout\"}"
+            } else {
+                proc.exitValue() to out.toString().trim()
             }
-            val done = proc.waitFor(timeoutSec, TimeUnit.SECONDS)
-            if (!done) {
-                proc.destroyForcibly()
-                return -1 to "{\"ok\":false,\"error\":\"timeout\"}"
-            }
-            proc.exitValue() to sb.toString().trim()
-        } catch (t: Throwable) {
-            -1 to "{\"ok\":false,\"error\":\"su_failed\"}"
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            -1 to "{\"ok\":false,\"error\":\"interrupted\"}"
+        } finally {
+            // Only detaches from the pipe: privctl runs as root, the app cannot (and must not)
+            // kill it halfway through a lock. privctl bounds its own runtime.
+            proc.destroy()
         }
     }
 
@@ -112,8 +120,10 @@ object RootBridge {
         return JSONObject().put("ok", false).put("error", raw.ifEmpty { "empty_output" })
     }
 
-    fun status(context: Context): PrivStatus {
-        val (rc, out) = execCtl("status", 10)
+    fun status(context: Context): PrivStatus = parseStatus(context, execCtl("status", 20))
+
+    private fun parseStatus(context: Context, result: Pair<Int, String>): PrivStatus {
+        val (rc, out) = result
         val j = parseJson(out)
         val ok = rc == 0 && j.optBoolean("ok", false)
         val code = j.optString("secret_code", getSecretCode(context))
@@ -142,15 +152,30 @@ object RootBridge {
     private fun execCtl(subCmd: String, timeoutSec: Long = 15): Pair<Int, String> =
         execCtl(subCmd.split(' ').filter { it.isNotEmpty() }, timeoutSec)
 
-    fun unlock(): JSONObject = parseJson(execCtl(listOf("unlock"), 12).second)
+    fun unlock(): JSONObject = parseJson(execCtl(listOf("unlock"), 30).second)
 
-    fun lock(fromVault: Boolean = true): JSONObject = parseJson(
-        execCtl(if (fromVault) listOf("lock", "--from-vault") else listOf("lock"), 12).second
-    )
+    /** Returns true only when privctl confirmed that the slot's CE storage is locked again. */
+    fun lock(): Boolean {
+        val j = parseJson(execCtl(listOf("lock", "--from-vault"), 30).second)
+        return j.optBoolean("ok", false) && !j.optBoolean("ce_unlocked", true)
+    }
+
+    /**
+     * Checks a dialed code against config.conf and opens the gate as root when it matches.
+     * Null means root or the module could not answer.
+     */
+    fun dial(code: String): Boolean? {
+        val j = parseJson(execCtl(listOf("dial", code), 8).second)
+        return if (j.has("match")) j.optBoolean("match") else null
+    }
+
+    fun grantPermissions() {
+        execCtl(listOf("grant"), 15)
+    }
 
     fun launch(pkg: String): JSONObject {
         if (!isValidPkg(pkg)) return JSONObject().put("ok", false).put("error", "invalid_pkg")
-        return parseJson(execCtl(listOf("launch", pkg), 15).second)
+        return parseJson(execCtl(listOf("launch", pkg), 30).second)
     }
 
     fun listApps(): AppLists {
@@ -180,11 +205,11 @@ object RootBridge {
 
     fun installExisting(pkg: String): JSONObject {
         if (!isValidPkg(pkg)) return JSONObject().put("ok", false).put("error", "invalid_pkg")
-        return parseJson(execCtl(listOf("install-existing", pkg), 25).second)
+        return parseJson(execCtl(listOf("install-existing", pkg), 60).second)
     }
 
     fun installApkPath(path: String): JSONObject {
-        return parseJson(execCtl(listOf("install-apk", path), 60).second)
+        return parseJson(execCtl(listOf("install-apk", path), 130).second)
     }
 
     fun uninstallVault(pkg: String): JSONObject {
@@ -204,27 +229,20 @@ object RootBridge {
         lockDelaySec: Int,
         cloak: Boolean,
         secretCode: String
-    ): JSONObject {
-        if (isValidCode(secretCode)) saveSecretCode(context, secretCode)
+    ): PrivStatus {
         val d = lockDelaySec.coerceIn(0, 3600)
-        val cFlag = if (cloak) 1 else 0
         val args = mutableListOf(
             "set-config",
             "vol_chord=${if (volChord) 1 else 0}",
             "lock_screen_off=${if (lockScreenOff) 1 else 0}",
             "lock_delay_sec=$d",
-            "cloak=$cFlag",
-            "cloak_home=$cFlag",
-            "cloak_resolver=$cFlag",
-            "cloak_installer=$cFlag",
-            "cloak_systemui=$cFlag",
-            "cloak_seccenter=$cFlag"
+            "cloak=${if (cloak) 1 else 0}" // per-process switches belong to the WebUI
         )
         if (isValidCode(secretCode)) args += "secret_code=$secretCode"
-        return parseJson(execCtl(args, 12).second)
+        return parseStatus(context, execCtl(args, 30))
     }
 
-    fun provision(): JSONObject = parseJson(execCtl(listOf("provision"), 10).second)
+    fun provision(): JSONObject = parseJson(execCtl(listOf("provision"), 20).second)
 
     fun restartHome(): JSONObject = parseJson(execCtl(listOf("restart-home"), 10).second)
 }

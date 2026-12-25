@@ -1,6 +1,8 @@
 package io.syscal.helper
 
+import android.app.AlarmManager
 import android.content.Intent
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.drawable.Drawable
 import android.net.Uri
@@ -8,11 +10,15 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.os.UserHandle
+import android.os.UserManager
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextWatcher
+import android.util.LruCache
 import android.view.LayoutInflater
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.EditText
 import android.widget.ImageView
@@ -24,6 +30,8 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.materialswitch.MaterialSwitch
 import java.io.File
@@ -33,10 +41,10 @@ import java.util.concurrent.Executors
 
 class VaultActivity : AppCompatActivity() {
 
-    private data class ResolvedMeta(val label: String, val icon: Drawable?)
-
-    private val io = Executors.newSingleThreadExecutor()
-    private val metaCache = ConcurrentHashMap<String, ResolvedMeta>()
+    private val io = Executors.newSingleThreadExecutor()     // privctl calls, may block for seconds
+    private val metaIo = Executors.newSingleThreadExecutor() // labels and icons
+    private val labels = ConcurrentHashMap<String, String>()
+    private val icons = LruCache<String, Drawable>(96)
 
     private lateinit var tvHeaderStatus: TextView
     private lateinit var btnLockAndExit: MaterialButton
@@ -48,7 +56,8 @@ class VaultActivity : AppCompatActivity() {
     private lateinit var navSettings: MaterialButton
 
     private lateinit var listVaultContainer: LinearLayout
-    private lateinit var listHostContainer: LinearLayout
+    private lateinit var listHost: RecyclerView
+    private lateinit var tvHostEmpty: TextView
     private lateinit var etSearchHost: EditText
 
     private lateinit var tvDiagSummary: TextView
@@ -59,8 +68,11 @@ class VaultActivity : AppCompatActivity() {
     private lateinit var etSecretCode: EditText
 
     private var cachedLists = AppLists(false, 11, emptyList(), emptyList())
-    @Volatile
-    private var skipNextStartReload = false
+    private val hostAdapter = HostAdapter()
+    private var hostRowsShown: List<AppRow>? = null // null until the clone tab has been opened
+    private var hostTabVisible = false
+    private var firstStart = true
+    private var settingsLoaded = false
 
     private val apkPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
         if (uri != null) installPickedApk(uri)
@@ -68,6 +80,10 @@ class VaultActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (!UnlockActivity.sessionAuthenticated) {
+            finishAndRemoveTask()
+            return
+        }
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         setContentView(R.layout.activity_vault)
 
@@ -81,7 +97,10 @@ class VaultActivity : AppCompatActivity() {
         navSettings = findViewById(R.id.navSettings)
 
         listVaultContainer = findViewById(R.id.listVaultContainer)
-        listHostContainer = findViewById(R.id.listHostContainer)
+        tvHostEmpty = findViewById(R.id.tvHostEmpty)
+        listHost = findViewById(R.id.listHost)
+        listHost.layoutManager = LinearLayoutManager(this)
+        listHost.adapter = hostAdapter
         etSearchHost = findViewById(R.id.etSearchHost)
 
         tvDiagSummary = findViewById(R.id.tvDiagSummary)
@@ -92,7 +111,11 @@ class VaultActivity : AppCompatActivity() {
         etSecretCode = findViewById(R.id.etSecretCode)
 
         btnLockAndExit.setOnClickListener { lockAndExit() }
-        findViewById<MaterialButton>(R.id.btnRefreshVault).setOnClickListener { reloadAll() }
+        findViewById<MaterialButton>(R.id.btnRefreshVault).setOnClickListener {
+            labels.clear()
+            icons.evictAll()
+            reloadAll()
+        }
         findViewById<MaterialButton>(R.id.btnPickApk).setOnClickListener {
             apkPicker.launch(arrayOf("application/vnd.android.package-archive", "*/*"))
         }
@@ -125,27 +148,40 @@ class VaultActivity : AppCompatActivity() {
         etSearchHost.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                renderHostList()
+                filterHostList()
             }
             override fun afterTextChanged(s: Editable?) {}
         })
-
-        skipNextStartReload = true
-        reloadAll()
     }
 
     override fun onStart() {
         super.onStart()
-        if (skipNextStartReload) {
-            skipNextStartReload = false
+        if (firstStart) {
+            firstStart = false
+            reloadAll()
             return
         }
-        reloadAll()
+        // Coming back from an app: ask the framework directly instead of starting su + ART.
+        when (isSlotUnlocked()) {
+            true -> refreshLists()
+            false -> exitVault()
+            null -> reloadAll()
+        }
     }
 
     override fun onDestroy() {
-        io.shutdownNow()
+        // Not shutdownNow(): an APK that is still being installed needs its staged copy.
+        io.shutdown()
+        metaIo.shutdownNow()
         super.onDestroy()
+    }
+
+    /** Null if this user may not query the slot, i.e. it is not a profile of the current user. */
+    private fun isSlotUnlocked(): Boolean? = try {
+        val slot = UserHandle.getUserHandleForUid(cachedLists.hiddenUid * 100_000)
+        getSystemService(UserManager::class.java).isUserUnlocked(slot)
+    } catch (_: SecurityException) {
+        null
     }
 
     private fun selectTab(idx: Int) {
@@ -156,43 +192,78 @@ class VaultActivity : AppCompatActivity() {
         navVault.setTextColor(if (idx == 0) 0xFF4C8DFF.toInt() else 0xFF8B94A8.toInt())
         navMigrate.setTextColor(if (idx == 1) 0xFF4C8DFF.toInt() else 0xFF8B94A8.toInt())
         navSettings.setTextColor(if (idx == 2) 0xFF4C8DFF.toInt() else 0xFF8B94A8.toInt())
+
+        hostTabVisible = (idx == 1)
+        if (hostTabVisible) loadHostList()
     }
 
+    /** Full state: su + ART. Only for the first open, manual refresh and as a fallback. */
     private fun reloadAll() {
         io.execute {
             val st = RootBridge.status(this)
-            val lists = RootBridge.listApps()
-            for (row in lists.vault + lists.host) {
-                resolveMeta(row)
+            if (st.ok && (!st.ceUnlocked || !st.unlocked)) {
+                runOnUiThread { exitVault() }
+                return@execute
             }
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                cachedLists = lists
-                bindStatus(st)
-                renderVaultList()
-                renderHostList()
+            runOnUiThread { if (!isGone()) bindStatus(st) }
+            loadLists()
+            if (st.ok && !hasRuntimePermissions()) {
+                RootBridge.grantPermissions()
+                runOnUiThread { if (!isGone()) bindStatus(st) }
             }
         }
     }
 
+    private fun refreshLists() {
+        io.execute { loadLists() }
+    }
+
+    private fun loadLists() {
+        val lists = RootBridge.listApps()
+        if (!lists.ok) return
+        for (row in lists.vault) {
+            labelOf(row)
+            iconOf(row)
+        }
+        runOnUiThread {
+            if (isGone()) return@runOnUiThread
+            if (lists == cachedLists && listVaultContainer.childCount > 0) return@runOnUiThread
+            cachedLists = lists
+            tvHeaderStatus.text = "Slot ${lists.hiddenUid} · 活动态 · 共 ${lists.vault.size} 项"
+            renderVaultList()
+            if (hostTabVisible) loadHostList()
+        }
+    }
+
+    private fun isGone(): Boolean = isFinishing || isDestroyed
+
+    // Lost after reinstalling the app, or never granted if it was installed after the module.
+    private fun hasRuntimePermissions(): Boolean =
+        Settings.canDrawOverlays(this) &&
+            getSystemService(AlarmManager::class.java)?.canScheduleExactAlarms() == true
+
+    private fun exitVault() {
+        labels.clear()
+        icons.evictAll()
+        finishAndRemoveTask()
+        Handler(Looper.getMainLooper()).postDelayed({ Process.killProcess(Process.myPid()) }, 250)
+    }
+
     private fun bindStatus(st: PrivStatus) {
-        if (st.ok && (!st.ceUnlocked || !st.unlocked)) {
-            metaCache.clear()
-            finishAndRemoveTask()
-            Process.killProcess(Process.myPid())
+        if (!st.ok) {
+            // Leave the policy form alone: these would be defaults, not the user's settings.
+            tvHeaderStatus.text = "Slot ${st.hiddenUid} · 状态读取失败"
+            tvHeaderStatus.setTextColor(0xFFF59E0B.toInt())
+            tvDiagSummary.text = "状态读取失败: ${st.error}"
             return
         }
-        tvHeaderStatus.text = if (st.ceUnlocked) {
-            "Slot ${st.hiddenUid} · 活动态 · 共 ${st.appCount} 项"
-        } else {
-            "Slot ${st.hiddenUid} · 已挂起锁闭"
-        }
-        tvHeaderStatus.setTextColor(if (st.ceUnlocked) 0xFF2AC769.toInt() else 0xFFF59E0B.toInt())
+        tvHeaderStatus.text = "Slot ${st.hiddenUid} · 活动态 · 共 ${st.appCount} 项"
+        tvHeaderStatus.setTextColor(0xFF2AC769.toInt())
 
         val overlayOk = Settings.canDrawOverlays(this)
         tvDiagSummary.text = buildString {
             append("目标槽位: User ").append(st.hiddenUid).append('\n')
-            append("存储分区: ").append(if (st.ceUnlocked) "已挂载 (会话活动)" else "已挂起 (CE 已锁闭)").append('\n')
+            append("存储分区: 已挂载 (会话活动)\n")
             append("视图过滤: ").append(if (st.nyazygiskOk) "运行中" else "未检测到").append('\n')
             append("按键监听: ").append(if (st.watchRunning) "待命中 (零轮询 poll)" else "已关闭").append('\n')
             append("拨号快捷呼出(悬浮窗): ").append(if (overlayOk) "已允许" else "未开启 · 点击此处配置")
@@ -202,36 +273,30 @@ class VaultActivity : AppCompatActivity() {
         swCloak.isChecked = st.cloak
         etLockDelay.setText(st.lockDelaySec.toString())
         etSecretCode.setText(st.secretCode)
+        settingsLoaded = true
     }
 
-    private fun resolveMeta(row: AppRow): ResolvedMeta {
-        metaCache[row.pkg]?.let { return it }
-        val pm = packageManager
-        val resolved = try {
-            val ai = pm.getApplicationInfo(row.pkg, PackageManager.MATCH_UNINSTALLED_PACKAGES)
-            ResolvedMeta(ai.loadLabel(pm).toString(), ai.loadIcon(pm))
-        } catch (_: Throwable) {
-            try {
-                if (row.apkPath.isNotEmpty()) {
-                    val pi = pm.getPackageArchiveInfo(row.apkPath, 0)
-                    val ai = pi?.applicationInfo
-                    if (ai != null) {
-                        ai.sourceDir = row.apkPath
-                        ai.publicSourceDir = row.apkPath
-                        ResolvedMeta(ai.loadLabel(pm).toString(), ai.loadIcon(pm))
-                    } else {
-                        ResolvedMeta(row.pkg, null)
-                    }
-                } else {
-                    ResolvedMeta(row.pkg, null)
-                }
-            } catch (_: Throwable) {
-                ResolvedMeta(row.pkg, null)
+    private fun <T> withAppInfo(row: AppRow, block: (ApplicationInfo) -> T): T? = try {
+        block(packageManager.getApplicationInfo(row.pkg, PackageManager.MATCH_UNINSTALLED_PACKAGES))
+    } catch (_: Throwable) {
+        try {
+            // Installed in the slot only: read label and icon straight from the APK.
+            packageManager.getPackageArchiveInfo(row.apkPath, 0)?.applicationInfo?.let { ai ->
+                ai.sourceDir = row.apkPath
+                ai.publicSourceDir = row.apkPath
+                block(ai)
             }
+        } catch (_: Throwable) {
+            null
         }
-        metaCache[row.pkg] = resolved
-        return resolved
     }
+
+    private fun labelOf(row: AppRow): String = labels[row.pkg]
+        ?: (withAppInfo(row) { it.loadLabel(packageManager).toString() } ?: row.pkg)
+            .also { labels[row.pkg] = it }
+
+    private fun iconOf(row: AppRow): Drawable? = icons[row.pkg]
+        ?: withAppInfo(row) { it.loadIcon(packageManager) }?.also { icons.put(row.pkg, it) }
 
     private fun renderVaultList() {
         listVaultContainer.removeAllViews()
@@ -249,16 +314,16 @@ class VaultActivity : AppCompatActivity() {
         val inflater = LayoutInflater.from(this)
         for (row in cachedLists.vault) {
             val v = inflater.inflate(R.layout.item_app_row, listVaultContainer, false)
-            val meta = metaCache[row.pkg] ?: ResolvedMeta(row.pkg, null)
-            v.findViewById<ImageView>(R.id.ivAppIcon).setImageDrawable(meta.icon)
-            v.findViewById<TextView>(R.id.tvAppLabel).text = meta.label
+            val label = labels[row.pkg] ?: row.pkg
+            v.findViewById<ImageView>(R.id.ivAppIcon).setImageDrawable(icons[row.pkg])
+            v.findViewById<TextView>(R.id.tvAppLabel).text = label
             v.findViewById<TextView>(R.id.tvAppPkg).text =
                 if (row.inOtherSpace) "${row.pkg} · 双实例共存" else "${row.pkg} · 仅 Slot 11 存在"
 
             val btnLaunch = v.findViewById<MaterialButton>(R.id.btnItemPrimary)
             btnLaunch.text = "打开"
-            btnLaunch.setOnClickListener { launchVaultApp(row.pkg, meta.label) }
-            v.setOnClickListener { launchVaultApp(row.pkg, meta.label) }
+            btnLaunch.setOnClickListener { launchVaultApp(row.pkg, label) }
+            v.setOnClickListener { launchVaultApp(row.pkg, label) }
 
             val btnMore = v.findViewById<MaterialButton>(R.id.btnItemMore)
             btnMore.setOnClickListener { anchor ->
@@ -269,8 +334,8 @@ class VaultActivity : AppCompatActivity() {
                 }
                 pop.setOnMenuItemClickListener { item ->
                     when (item.itemId) {
-                        1 -> confirmUninstallVault(row.pkg, meta.label)
-                        2 -> confirmUninstallHost(row.pkg, meta.label)
+                        1 -> confirmUninstallVault(row.pkg, label)
+                        2 -> confirmUninstallHost(row.pkg, label)
                     }
                     true
                 }
@@ -280,61 +345,93 @@ class VaultActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderHostList() {
-        listHostContainer.removeAllViews()
-        val query = etSearchHost.text.toString().trim().lowercase()
-        val rows = cachedLists.host.filter { row ->
-            if (query.isEmpty()) return@filter true
-            val label = metaCache[row.pkg]?.label?.lowercase() ?: ""
-            row.pkg.lowercase().contains(query) || label.contains(query)
-        }
-
-        if (rows.isEmpty()) {
-            val empty = TextView(this).apply {
-                text = "没有匹配的本机应用"
-                setTextColor(0xFF8B94A8.toInt())
-                setPadding(16, 40, 16, 40)
-                textAlignment = View.TEXT_ALIGNMENT_CENTER
+    /** Labels are needed for search and are cheap; icons are decoded per visible row. */
+    private fun loadHostList() {
+        val rows = cachedLists.host
+        if (hostRowsShown == rows) return
+        if (hostRowsShown == null) showHostHint("正在读取本机应用...")
+        metaIo.execute {
+            rows.forEach { labelOf(it) }
+            runOnUiThread {
+                if (isGone() || rows != cachedLists.host) return@runOnUiThread
+                hostRowsShown = rows
+                filterHostList()
             }
-            listHostContainer.addView(empty)
-            return
+        }
+    }
+
+    private fun filterHostList() {
+        val rows = hostRowsShown ?: return
+        val query = etSearchHost.text.toString().trim()
+        val shown = if (query.isEmpty()) rows else rows.filter {
+            it.pkg.contains(query, ignoreCase = true) ||
+                labels[it.pkg]?.contains(query, ignoreCase = true) == true
+        }
+        showHostHint(if (shown.isEmpty()) "没有匹配的本机应用" else null)
+        hostAdapter.submit(shown)
+    }
+
+    private fun showHostHint(text: String?) {
+        tvHostEmpty.text = text
+        tvHostEmpty.visibility = if (text == null) View.GONE else View.VISIBLE
+    }
+
+    private class HostHolder(v: View) : RecyclerView.ViewHolder(v) {
+        val icon: ImageView = v.findViewById(R.id.ivAppIcon)
+        val label: TextView = v.findViewById(R.id.tvAppLabel)
+        val pkg: TextView = v.findViewById(R.id.tvAppPkg)
+        val action: MaterialButton = v.findViewById(R.id.btnItemPrimary)
+
+        @Volatile
+        var boundPkg: String = ""
+
+        init {
+            v.findViewById<View>(R.id.btnItemMore).visibility = View.GONE
+        }
+    }
+
+    private inner class HostAdapter : RecyclerView.Adapter<HostHolder>() {
+        private var rows: List<AppRow> = emptyList()
+
+        fun submit(next: List<AppRow>) {
+            rows = next
+            notifyDataSetChanged()
         }
 
-        val inflater = LayoutInflater.from(this)
-        for (row in rows) {
-            val v = inflater.inflate(R.layout.item_app_row, listHostContainer, false)
-            val meta = metaCache[row.pkg] ?: ResolvedMeta(row.pkg, null)
-            v.findViewById<ImageView>(R.id.ivAppIcon).setImageDrawable(meta.icon)
-            v.findViewById<TextView>(R.id.tvAppLabel).text = meta.label
-            v.findViewById<TextView>(R.id.tvAppPkg).text =
-                if (row.inOtherSpace) "${row.pkg} · 已在 Slot 11" else row.pkg
+        override fun getItemCount(): Int = rows.size
 
-            val btnPrimary = v.findViewById<MaterialButton>(R.id.btnItemPrimary)
-            val btnMore = v.findViewById<MaterialButton>(R.id.btnItemMore)
-            btnMore.visibility = View.GONE
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int) =
+            HostHolder(LayoutInflater.from(parent.context).inflate(R.layout.item_app_row, parent, false))
 
-            if (row.inOtherSpace) {
-                btnPrimary.text = "已存在"
-                btnPrimary.isEnabled = false
+        override fun onBindViewHolder(h: HostHolder, position: Int) {
+            val row = rows[position]
+            h.boundPkg = row.pkg
+            h.label.text = labels[row.pkg] ?: row.pkg
+            h.pkg.text = if (row.inOtherSpace) "${row.pkg} · 已在 Slot 11" else row.pkg
+            h.action.text = if (row.inOtherSpace) "已存在" else "克隆"
+            h.action.isEnabled = !row.inOtherSpace
+            h.action.setOnClickListener { cloneToSlot(row) }
+
+            val cached = icons[row.pkg]
+            h.icon.setImageDrawable(cached)
+            if (cached == null) metaIo.execute {
+                if (h.boundPkg != row.pkg) return@execute // scrolled away before its turn
+                val icon = iconOf(row)
+                runOnUiThread { if (h.boundPkg == row.pkg) h.icon.setImageDrawable(icon) }
+            }
+        }
+    }
+
+    private fun cloneToSlot(row: AppRow) {
+        toast("正在克隆 ${labels[row.pkg] ?: row.pkg}...")
+        io.execute {
+            val r = RootBridge.installExisting(row.pkg)
+            if (r.optBoolean("ok")) {
+                toastOnUi("已克隆至 Slot 11，可返回主列表打开")
+                loadLists()
             } else {
-                btnPrimary.text = "克隆"
-                btnPrimary.isEnabled = true
-                btnPrimary.setOnClickListener {
-                    toast("正在克隆 ${meta.label}...")
-                    io.execute {
-                        val r = RootBridge.installExisting(row.pkg)
-                        runOnUiThread {
-                            if (r.optBoolean("ok")) {
-                                toast("已克隆至 Slot 11，可返回主列表打开")
-                                reloadAll()
-                            } else {
-                                toast("克隆失败: ${r.optString("out")}")
-                            }
-                        }
-                    }
-                }
+                toastOnUi("克隆失败: ${r.optString("out").ifEmpty { r.optString("error") }}")
             }
-            listHostContainer.addView(v)
         }
     }
 
@@ -357,7 +454,7 @@ class VaultActivity : AppCompatActivity() {
                 io.execute {
                     val r = RootBridge.uninstallVault(pkg)
                     toastOnUi(if (r.optBoolean("ok")) "已从 Slot 11 卸载" else "卸载失败")
-                    reloadAll()
+                    loadLists()
                 }
             }.show()
     }
@@ -371,7 +468,7 @@ class VaultActivity : AppCompatActivity() {
                 io.execute {
                     val r = RootBridge.uninstallHost(pkg)
                     toastOnUi(if (r.optBoolean("ok")) "主实例副本已移除" else "操作失败")
-                    reloadAll()
+                    loadLists()
                 }
             }.show()
     }
@@ -391,7 +488,7 @@ class VaultActivity : AppCompatActivity() {
                 }
                 val r = RootBridge.installApkPath(stage.absolutePath)
                 toastOnUi(if (r.optBoolean("ok")) "安装成功" else "安装失败: ${r.optString("out")}")
-                reloadAll()
+                loadLists()
             } catch (t: Throwable) {
                 toastOnUi("安装异常: ${t.message}")
             } finally {
@@ -401,44 +498,44 @@ class VaultActivity : AppCompatActivity() {
     }
 
     private fun savePolicy() {
+        if (!settingsLoaded) {
+            toast("尚未读取到当前配置，请先刷新")
+            return
+        }
         val code = etSecretCode.text.toString().trim()
         if (!RootBridge.isValidCode(code)) {
             toast("拨号代码需为 3~16 位数字")
             return
         }
         val delay = etLockDelay.text.toString().trim().toIntOrNull()?.coerceIn(0, 3600) ?: 0
+        val volChord = swVolChord.isChecked
+        val lockScreenOff = swLockScreenOff.isChecked
+        val cloak = swCloak.isChecked
         io.execute {
-            val r = RootBridge.saveSettings(
-                this,
-                volChord = swVolChord.isChecked,
-                lockScreenOff = swLockScreenOff.isChecked,
-                lockDelaySec = delay,
-                cloak = swCloak.isChecked,
-                secretCode = code
-            )
-            toastOnUi(if (r.optBoolean("ok")) "策略已保存并生效" else "保存失败")
-            reloadAll()
+            val st = RootBridge.saveSettings(this, volChord, lockScreenOff, delay, cloak, code)
+            runOnUiThread {
+                if (isGone()) return@runOnUiThread
+                if (st.ok) bindStatus(st)
+                toast(if (st.ok) "策略已保存并生效" else "保存失败: ${st.error}")
+            }
         }
     }
 
     private fun lockAndExit() {
         btnLockAndExit.isEnabled = false
         toast("正在挂起并清理工作区...")
-        stopService(Intent(this, SessionGuardService::class.java))
         io.execute {
-            val r = RootBridge.lock(fromVault = true)
+            val locked = RootBridge.lock()
             runOnUiThread {
-                val ceLocked = !r.optBoolean("ce_unlocked", true)
-                metaCache.clear()
-                Toast.makeText(
-                    this,
-                    if (ceLocked) "工作区已挂起 · 状态已重置" else "挂起异常，请检查状态",
-                    Toast.LENGTH_SHORT
-                ).show()
-                finishAndRemoveTask()
-                Handler(Looper.getMainLooper()).postDelayed({
-                    Process.killProcess(Process.myPid())
-                }, 250)
+                if (locked) {
+                    stopService(Intent(this, SessionGuardService::class.java))
+                    Toast.makeText(this, "工作区已挂起 · 状态已重置", Toast.LENGTH_SHORT).show()
+                    exitVault()
+                } else {
+                    // Keep the guard service: it is what locks the slot at the next screen-off.
+                    btnLockAndExit.isEnabled = true
+                    if (!isGone()) toast("挂起失败，请重试")
+                }
             }
         }
     }
@@ -449,7 +546,7 @@ class VaultActivity : AppCompatActivity() {
 
     private fun toastOnUi(msg: String) {
         runOnUiThread {
-            if (!isFinishing && !isDestroyed) toast(msg)
+            if (!isGone()) toast(msg)
         }
     }
 }

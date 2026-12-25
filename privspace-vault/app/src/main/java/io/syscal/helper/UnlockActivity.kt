@@ -14,6 +14,16 @@ import java.util.concurrent.Executors
 
 class UnlockActivity : AppCompatActivity() {
 
+    companion object {
+        /**
+         * Lives and dies with this process. A vault screen restored by the system after the process
+         * was killed has not been authenticated and must not show anything.
+         */
+        @Volatile
+        var sessionAuthenticated = false
+            private set
+    }
+
     private lateinit var tvTitle: TextView
     private lateinit var tvSub: TextView
     private lateinit var btnRetry: MaterialButton
@@ -44,7 +54,7 @@ class UnlockActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
-        io.shutdownNow()
+        io.shutdown()
         super.onDestroy()
     }
 
@@ -115,10 +125,8 @@ class UnlockActivity : AppCompatActivity() {
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 if (ok) {
-                    val delaySec = res.optInt("lock_delay_sec", 0)
-                    val guardIntent = Intent(this, SessionGuardService::class.java)
-                        .putExtra("lock_delay_sec", delaySec)
-                    ContextCompat.startForegroundService(this, guardIntent)
+                    // privctl already started SessionGuardService if lock_screen_off is enabled.
+                    sessionAuthenticated = true
                     startActivity(
                         Intent(this, VaultActivity::class.java)
                             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)

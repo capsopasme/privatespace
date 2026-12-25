@@ -1,5 +1,6 @@
 package io.syscal.helper
 
+import android.app.ActivityManager
 import android.app.AlarmManager
 import android.app.Notification
 import android.app.NotificationChannel
@@ -18,6 +19,7 @@ import android.os.Process
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class SessionGuardService : Service() {
 
@@ -25,24 +27,18 @@ class SessionGuardService : Service() {
         private const val CHANNEL_ID = "syscal_guard"
         private const val NOTIF_ID = 1011
         private const val ACTION_DELAYED_LOCK = "io.syscal.helper.ACTION_DELAYED_LOCK"
+        private const val LOCK_ATTEMPTS = 3
     }
 
     private val io = Executors.newSingleThreadExecutor()
     private var lockDelaySec = 0
     private var receiverRegistered = false
-    @Volatile
-    private var locking = false
+    private val locking = AtomicBoolean(false)
 
     private val eventReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                Intent.ACTION_SCREEN_OFF -> {
-                    if (lockDelaySec <= 0) {
-                        performLockAndExit()
-                    } else {
-                        scheduleDelayedLock(lockDelaySec)
-                    }
-                }
+                Intent.ACTION_SCREEN_OFF -> onScreenOff()
                 Intent.ACTION_SCREEN_ON -> cancelDelayedLock()
                 ACTION_DELAYED_LOCK -> performLockAndExit()
             }
@@ -80,6 +76,8 @@ class SessionGuardService : Service() {
         if (intent != null) {
             lockDelaySec = intent.getIntExtra("lock_delay_sec", lockDelaySec).coerceIn(0, 3600)
         }
+        // The screen may have gone off while the slot was still being unlocked.
+        if (getSystemService(PowerManager::class.java)?.isInteractive == false) onScreenOff()
         return START_NOT_STICKY
     }
 
@@ -91,7 +89,7 @@ class SessionGuardService : Service() {
             } catch (_: Throwable) {}
             receiverRegistered = false
         }
-        io.shutdownNow()
+        io.shutdown() // never interrupt a lock that is already running
         super.onDestroy()
     }
 
@@ -122,29 +120,53 @@ class SessionGuardService : Service() {
         am.cancel(alarmPendingIntent())
     }
 
+    private fun onScreenOff() {
+        if (lockDelaySec <= 0) performLockAndExit() else scheduleDelayedLock(lockDelaySec)
+    }
+
     private fun performLockAndExit() {
-        if (locking) return
-        locking = true
+        if (!locking.compareAndSet(false, true)) return
         val pm = getSystemService(PowerManager::class.java)
         val wl = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "syscal:guard_lock")?.apply {
             setReferenceCounted(false)
-            acquire(15_000L)
+            acquire(100_000L) // upper bound only, released below as soon as the lock is done
         }
         io.execute {
+            var locked = false
             try {
-                RootBridge.lock(fromVault = true)
+                for (attempt in 1..LOCK_ATTEMPTS) {
+                    locked = RootBridge.lock()
+                    if (locked || attempt == LOCK_ATTEMPTS) break
+                    Thread.sleep(1000L * attempt)
+                }
+                // Still open: stay alive and keep listening, the next screen-off tries again.
+                if (locked) shutDownProcess()
             } finally {
+                locking.set(false)
                 try {
                     if (wl?.isHeld == true) wl.release()
                 } catch (_: Throwable) {}
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
-                try {
-                    Thread.sleep(150)
-                } catch (_: InterruptedException) {}
-                Process.killProcess(Process.myPid())
             }
         }
+    }
+
+    private fun shutDownProcess() {
+        // Remove the vault screen first: ActivityTaskManager keeps the record of an activity whose
+        // process was killed and would bring it back once the phone is unlocked. The gate stays: it
+        // shows nothing private and may just have been opened again.
+        try {
+            getSystemService(ActivityManager::class.java)?.appTasks?.forEach { task ->
+                if (task.taskInfo.topActivity?.className != UnlockActivity::class.java.name) {
+                    task.finishAndRemoveTask()
+                }
+            }
+        } catch (_: Throwable) {}
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+        try {
+            Thread.sleep(150)
+        } catch (_: InterruptedException) {}
+        Process.killProcess(Process.myPid())
     }
 
     private fun ensureChannel() {

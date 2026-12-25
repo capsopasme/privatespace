@@ -132,16 +132,20 @@
                 android:textColorHint="#6E778B"
                 android:textSize="14sp" />
 
-            <ScrollView
+            <TextView
+                android:id="@+id/tvHostEmpty"
                 android:layout_width="match_parent"
-                android:layout_height="match_parent">
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:paddingVertical="16dp"
+                android:textColor="#8B94A8"
+                android:visibility="gone" />
 
-                <LinearLayout
-                    android:id="@+id/listHostContainer"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="vertical" />
-            </ScrollView>
+            <androidx.recyclerview.widget.RecyclerView
+                android:id="@+id/listHost"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:scrollbars="vertical" />
         </LinearLayout>
 
         <!-- Tab 2: Settings -->

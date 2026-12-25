@@ -11,8 +11,8 @@ android {
         applicationId = "io.syscal.helper"
         minSdk = 31
         targetSdk = 36
-        versionCode = 100
-        versionName = "1.0.0"
+        versionCode = 110
+        versionName = "1.1.0"
     }
 
     val ksFile = file("C:/Android/.android/debug.keystore")
@@ -58,4 +58,5 @@ dependencies {
     implementation(libs.material)
     implementation(libs.androidx.activity)
     implementation(libs.androidx.biometric)
+    implementation(libs.androidx.recyclerview)
 }
