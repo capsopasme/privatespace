@@ -241,15 +241,15 @@ public final class PrivTool {
 
         if (!running && !unlocked && !ceUnlocked && quiet) {
             int tasksRemoved = removeTasksForUser(uid);
-            System.out.println("ok=1 tasks_removed=" + tasksRemoved
+            System.out.println("ok=1 noop=1 tasks_removed=" + tasksRemoved
                     + " running=0 unlocked=0 quiet=1 ce_unlocked=0");
             return 0;
         }
 
         // Request quiet mode first so Android stops the profile cleanly before force-stopping
-        tryRequestQuiet(um, true, uid);
+        boolean quietOk = tryRequestQuiet(um, true, uid);
 
-        long quietWaitEnd = System.nanoTime() + 650_000_000L;
+        long quietWaitEnd = System.nanoTime() + (quietOk ? 650_000_000L : 0L);
         while (System.nanoTime() < quietWaitEnd) {
             running = callBool(um, "isUserRunning", new Class[]{int.class}, uid);
             unlocked = callBool(um, "isUserUnlocked", new Class[]{int.class}, uid);
@@ -267,16 +267,18 @@ public final class PrivTool {
                 callInt(am, "stopUser", new Class[]{int.class, boolean.class, cbCls}, uid, Boolean.TRUE, null);
             } catch (Throwable ignored) {}
 
+            // stopUser() does not touch quiet mode, so waiting for it here would only burn the
+            // full timeout (under a wakelock) whenever the quiet request above was refused.
             long deadline = System.nanoTime() + 3_500_000_000L;
             while (System.nanoTime() < deadline) {
                 running = callBool(um, "isUserRunning", new Class[]{int.class}, uid);
                 unlocked = callBool(um, "isUserUnlocked", new Class[]{int.class}, uid);
-                quiet = callBool(um, "isQuietModeEnabled", new Class[]{int.class}, uid);
                 ceUnlocked = callBool(sm, "isCeStorageUnlocked", new Class[]{int.class}, uid);
-                if (!running && !unlocked && !ceUnlocked && quiet) break;
+                if (!running && !unlocked && !ceUnlocked) break;
                 Thread.sleep(50);
             }
 
+            quiet = callBool(um, "isQuietModeEnabled", new Class[]{int.class}, uid);
             tasksRemoved += removeTasksForUser(uid);
         }
 

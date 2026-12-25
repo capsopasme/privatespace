@@ -5,11 +5,13 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <string>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #include <unordered_set>
 #include <vector>
@@ -28,6 +30,12 @@ constexpr const char* kDexPath = "/data/adb/modules/privspace/bin/privtool.dex";
 constexpr const char* kNyahDisable = "/data/adb/modules/zygisksu/disable";
 constexpr const char* kNyahDir = "/data/adb/modules/zygisksu";
 
+// Every child is bounded, so whoever holds /dev/privctl.lock always lets go of it eventually.
+// `am stop-user -w` in particular waits for its callback with no timeout of its own.
+constexpr int kCmdTimeoutMs = 12000;
+constexpr int kInstallTimeoutMs = 120000;
+constexpr unsigned kLockWaitSec = 20;
+
 struct Config {
     int hidden_uid = 11;
     bool cloak = true;
@@ -45,23 +53,29 @@ struct Config {
 
 class ScopedFileLock {
 public:
-    explicit ScopedFileLock(const char* path) {
+    ScopedFileLock(const char* path, unsigned timeout_sec) {
         if (!path) return;
         fd_ = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-        if (fd_ >= 0) {
-            while (flock(fd_, LOCK_EX) != 0 && errno == EINTR) {}
-        }
+        if (fd_ < 0) return;
+        // Blocking flock() cut short by SIGALRM: bounded without polling.
+        struct sigaction sa{}, old{};
+        sa.sa_handler = [](int) {};
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGALRM, &sa, &old);
+        alarm(timeout_sec);
+        held_ = (flock(fd_, LOCK_EX) == 0);
+        alarm(0);
+        sigaction(SIGALRM, &old, nullptr);
     }
     ~ScopedFileLock() {
-        if (fd_ >= 0) {
-            flock(fd_, LOCK_UN);
-            close(fd_);
-        }
+        if (fd_ >= 0) close(fd_);
     }
     ScopedFileLock(const ScopedFileLock&) = delete;
     ScopedFileLock& operator=(const ScopedFileLock&) = delete;
+    bool held() const { return held_; }
 private:
     int fd_ = -1;
+    bool held_ = false;
 };
 
 std::string json_escape(const std::string& s) {
@@ -127,38 +141,79 @@ std::string watch_bin_path() {
     return kWatchBin;
 }
 
-std::string run_capture(const std::vector<const char*>& argv, int* exit_code = nullptr) {
+int64_t now_ms() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+}
+
+struct ExecOpts {
+    int timeout_ms = kCmdTimeoutMs;
+    bool as_system = false;
+    const char* classpath = nullptr;
+};
+
+std::string exec_capture(const std::vector<const char*>& argv, int* exit_code, const ExecOpts& opts) {
+    if (exit_code) *exit_code = -1;
     int pipefd[2]{};
-    if (pipe2(pipefd, O_CLOEXEC) != 0) {
-        if (exit_code) *exit_code = -1;
-        return {};
-    }
+    if (pipe2(pipefd, O_CLOEXEC) != 0) return {};
 
     pid_t pid = fork();
     if (pid == 0) {
-        close(pipefd[0]);
+        setpgid(0, 0); // am/pm are shell wrappers: a timeout has to reach their children too
+        const int null_fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (null_fd >= 0) dup2(null_fd, STDIN_FILENO); // own group must not touch a terminal stdin
         dup2(pipefd[1], STDOUT_FILENO);
         dup2(pipefd[1], STDERR_FILENO);
-        close(pipefd[1]);
+        if (opts.as_system) {
+            setgid(1000);
+            setuid(1000);
+        }
+        if (opts.classpath) setenv("CLASSPATH", opts.classpath, 1);
         execvp(argv[0], const_cast<char* const*>(argv.data()));
         _exit(127);
     }
     close(pipefd[1]);
+    if (pid < 0) {
+        close(pipefd[0]);
+        return {};
+    }
 
     std::string out;
-    char buf[4096];
-    ssize_t n = 0;
-    while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
+    const int64_t deadline = now_ms() + opts.timeout_ms;
+    bool timed_out = false;
+    for (;;) {
+        const int64_t left = deadline - now_ms();
+        struct pollfd pfd = {pipefd[0], POLLIN, 0};
+        const int rc = (left > 0) ? poll(&pfd, 1, static_cast<int>(left)) : 0;
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc <= 0) {
+            timed_out = true;
+            break;
+        }
+        char buf[4096];
+        const ssize_t n = read(pipefd[0], buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
         out.append(buf, static_cast<size_t>(n));
     }
     close(pipefd[0]);
+    if (timed_out) {
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+    }
 
     int st = 0;
-    if (pid > 0) waitpid(pid, &st, 0);
-    if (exit_code) {
-        *exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-    }
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    if (exit_code && !timed_out && WIFEXITED(st)) *exit_code = WEXITSTATUS(st);
     return out;
+}
+
+std::string run_capture(const std::vector<const char*>& argv, int* exit_code = nullptr,
+                        int timeout_ms = kCmdTimeoutMs) {
+    ExecOpts opts;
+    opts.timeout_ms = timeout_ms;
+    return exec_capture(argv, exit_code, opts);
 }
 
 bool ensure_ram_dex() {
@@ -209,58 +264,43 @@ bool ensure_ram_dex() {
 
 std::string run_privtool(const std::vector<const char*>& args, int* exit_code = nullptr,
                          bool as_system = false) {
-    std::string dp = (as_system && ensure_ram_dex()) ? std::string(kRamDexPath) : dex_path();
-
-    int pipefd[2]{};
-    if (pipe2(pipefd, O_CLOEXEC) != 0) {
-        if (exit_code) *exit_code = -1;
-        return {};
-    }
-
-    pid_t pid = fork();
-    if (pid == 0) {
-        close(pipefd[0]);
-        dup2(pipefd[1], STDOUT_FILENO);
-        dup2(pipefd[1], STDERR_FILENO);
-        close(pipefd[1]);
-        if (as_system) {
-            setgid(1000);
-            setuid(1000);
-        }
-        setenv("CLASSPATH", dp.c_str(), 1);
-
-        std::vector<const char*> full;
-        full.push_back("/system/bin/app_process");
-        full.push_back("/system/bin");
-        full.push_back("PrivTool");
-        for (const char* a : args) full.push_back(a);
-        full.push_back(nullptr);
-        execv("/system/bin/app_process", const_cast<char* const*>(full.data()));
-        _exit(127);
-    }
-    close(pipefd[1]);
-
-    std::string out;
-    char buf[1024];
-    ssize_t n = 0;
-    while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
-        out.append(buf, static_cast<size_t>(n));
-    }
-    close(pipefd[0]);
-
-    int st = 0;
-    if (pid > 0) waitpid(pid, &st, 0);
-    if (exit_code) {
-        *exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
-    }
-    return out;
+    const std::string dp = (as_system && ensure_ram_dex()) ? std::string(kRamDexPath) : dex_path();
+    std::vector<const char*> full = {"/system/bin/app_process", "/system/bin", "PrivTool"};
+    full.insert(full.end(), args.begin(), args.end());
+    full.push_back(nullptr);
+    ExecOpts opts;
+    opts.as_system = as_system;
+    opts.classpath = dp.c_str();
+    return exec_capture(full, exit_code, opts);
 }
+
+struct SlotState {
+    bool running = false;
+    bool unlocked = false;
+    bool quiet = false;
+    bool ce_unlocked = false;
+    bool locked() const { return !unlocked && !ce_unlocked; }
+    bool ready() const { return unlocked && ce_unlocked; }
+};
 
 int parse_kv_int(const std::string& text, const char* key, int def_val) {
     std::string pat = std::string(key) + "=";
     size_t p = text.find(pat);
     if (p == std::string::npos) return def_val;
     return std::atoi(text.c_str() + p + pat.size());
+}
+
+// `assume_open` picks the answer when PrivTool printed nothing (crash, timeout): a failed lock must
+// never be reported as locked, a failed unlock never as unlocked.
+SlotState parse_slot(const std::string& text, bool assume_open = false) {
+    const int def = assume_open ? 1 : 0;
+    SlotState s;
+    // Leading space: "unlocked=" is also a suffix of "ce_unlocked=".
+    s.running = parse_kv_int(text, "running", def) != 0;
+    s.unlocked = parse_kv_int(text, " unlocked", def) != 0;
+    s.quiet = parse_kv_int(text, " quiet", assume_open ? 0 : 1) != 0;
+    s.ce_unlocked = parse_kv_int(text, " ce_unlocked", def) != 0;
+    return s;
 }
 
 void ensure_data_dir() {
@@ -385,8 +425,19 @@ bool stop_watch() {
 }
 
 bool start_watch() {
-    if (is_watch_running()) return true;
     std::string bin = watch_bin_path();
+    int old_pid = 0;
+    if (is_watch_running(&old_pid)) {
+        // After an in-place update the old daemon keeps running its old binary. Compare inodes
+        // (stat follows /proc/<pid>/exe even if the file was replaced) and swap it if needed.
+        struct stat st_old{}, st_new{};
+        const std::string exe = "/proc/" + std::to_string(old_pid) + "/exe";
+        if (stat(exe.c_str(), &st_old) != 0 || stat(bin.c_str(), &st_new) != 0 ||
+            (st_old.st_ino == st_new.st_ino && st_old.st_dev == st_new.st_dev)) {
+            return true;
+        }
+        stop_watch();
+    }
     if (access(bin.c_str(), X_OK) != 0) return false;
 
     pid_t pid = fork();
@@ -450,11 +501,9 @@ bool user_exists(int uid) {
     return raw.find(pat) != std::string::npos;
 }
 
-void notify_watch_session(bool unlocked) {
+void signal_watch(int sig) {
     int pid = 0;
-    if (is_watch_running(&pid) && pid > 1) {
-        kill(pid, unlocked ? SIGUSR1 : SIGUSR2);
-    }
+    if (is_watch_running(&pid) && pid > 1) kill(pid, sig);
 }
 
 void mark_session_active(bool active) {
@@ -569,35 +618,66 @@ void ensure_vault_permissions(const Config& c) {
     run_capture({"cmd", "deviceidle", "whitelist", wl.c_str(), nullptr});
 }
 
-void sync_session_guard(const Config& c, bool running) {
-    notify_watch_session(running && c.lock_screen_off);
-    if (!c.lock_screen_off) {
-        std::string svc = c.vault_pkg + "/.SessionGuardService";
-        run_capture({"am", "stopservice", "--user", "0", "-n", svc.c_str(), nullptr});
-        return;
-    }
-    std::string svc = c.vault_pkg + "/.SessionGuardService";
-    if (running) {
-        std::string delay_s = std::to_string(c.lock_delay_sec);
-        run_capture({"am", "start-foreground-service", "--user", "0", "-n", svc.c_str(),
-                     "--ei", "lock_delay_sec", delay_s.c_str(),
-                     "--ei", "hidden_uid", std::to_string(c.hidden_uid).c_str(), nullptr});
-    } else {
-        run_capture({"am", "stopservice", "--user", "0", "-n", svc.c_str(), nullptr});
-    }
+void stop_guard_service(const Config& c) {
+    const std::string svc = c.vault_pkg + "/.SessionGuardService";
+    run_capture({"am", "stopservice", "--user", "0", "-n", svc.c_str(), nullptr});
 }
 
-int cmd_status(const Config& c) {
-    std::string ubuf = std::to_string(c.hidden_uid);
-    std::string st = run_privtool({"status", ubuf.c_str()});
-    int running = parse_kv_int(st, "running", 0);
-    int unlocked = parse_kv_int(st, "unlocked", 0);
-    int quiet = parse_kv_int(st, "quiet", 1);
-    int ce_unlocked = parse_kv_int(st, "ce_unlocked", 0);
+// The only place that starts SessionGuardService. Root may start foreground services from the
+// background, so this also covers unlocks from the WebUI or a vault screen that is already gone.
+void begin_session(const Config& c) {
+    mark_session_active(true);
+    signal_watch(c.lock_screen_off ? SIGUSR1 : SIGUSR2);
+    if (!c.lock_screen_off) {
+        stop_guard_service(c);
+        return;
+    }
+    const std::string svc = c.vault_pkg + "/.SessionGuardService";
+    const std::string delay_s = std::to_string(c.lock_delay_sec);
+    run_capture({"am", "start-foreground-service", "--user", "0", "-n", svc.c_str(),
+                 "--ei", "lock_delay_sec", delay_s.c_str(), nullptr});
+}
 
+void end_session() {
+    mark_session_active(false);
+    signal_watch(SIGUSR2);
+}
+
+SlotState query_slot(const Config& c, bool assume_open = false) {
+    const std::string ubuf = std::to_string(c.hidden_uid);
+    return parse_slot(run_privtool({"status", ubuf.c_str()}), assume_open);
+}
+
+// One ART start: PrivTool itself returns early when the slot is already unlocked.
+SlotState unlock_slot(const Config& c) {
+    const std::string ubuf = std::to_string(c.hidden_uid);
+    SlotState s = parse_slot(run_privtool({"unlock", ubuf.c_str()}, nullptr, true));
+    if (!s.ready()) {
+        run_capture({"am", "start-user", "-w", ubuf.c_str(), nullptr});
+        s = query_slot(c);
+    }
+    return s;
+}
+
+// One ART start: PrivTool itself returns early when the slot is already locked.
+SlotState lock_slot(const Config& c, std::string* raw = nullptr) {
+    const std::string ubuf = std::to_string(c.hidden_uid);
+    const std::string res = run_privtool({"lock", ubuf.c_str()}, nullptr, true);
+    if (raw) *raw = res;
+    SlotState s = parse_slot(res, true);
+    if (!s.locked()) {
+        run_capture({"am", "stop-user", "-w", "-f", ubuf.c_str(), nullptr});
+        run_privtool({"remove-tasks", ubuf.c_str()});
+        s = query_slot(c, true);
+    }
+    return s;
+}
+
+const char* js(bool v) { return v ? "true" : "false"; }
+
+int print_status(const Config& c, const SlotState& s) {
     bool nya_ok = (access(kNyahDir, F_OK) == 0 && access(kNyahDisable, F_OK) != 0);
     auto vpkgs = list_3p_packages(c.hidden_uid);
-    bool watch_on = is_watch_running();
 
     std::printf(
         "{\"ok\":true,\"hidden_uid\":%d,\"user_exists\":%s,"
@@ -607,16 +687,13 @@ int cmd_status(const Config& c) {
         "\"vol_chord\":%s,\"lock_screen_off\":%s,\"lock_delay_sec\":%d,"
         "\"secret_code\":%s,\"vault_pkg\":%s,\"app_count\":%zu,"
         "\"watch_running\":%s,\"nyazygisk_ok\":%s}\n",
-        c.hidden_uid, user_exists(c.hidden_uid) ? "true" : "false",
-        running ? "true" : "false", unlocked ? "true" : "false",
-        quiet ? "true" : "false", ce_unlocked ? "true" : "false",
-        c.cloak ? "true" : "false", c.cloak_home ? "true" : "false",
-        c.cloak_resolver ? "true" : "false", c.cloak_installer ? "true" : "false",
-        c.cloak_systemui ? "true" : "false", c.cloak_seccenter ? "true" : "false",
-        c.vol_chord ? "true" : "false", c.lock_screen_off ? "true" : "false",
-        c.lock_delay_sec, json_escape(c.secret_code).c_str(),
-        json_escape(c.vault_pkg).c_str(), vpkgs.size(),
-        watch_on ? "true" : "false", nya_ok ? "true" : "false");
+        c.hidden_uid, js(user_exists(c.hidden_uid)),
+        js(s.running), js(s.unlocked), js(s.quiet), js(s.ce_unlocked),
+        js(c.cloak), js(c.cloak_home), js(c.cloak_resolver), js(c.cloak_installer),
+        js(c.cloak_systemui), js(c.cloak_seccenter),
+        js(c.vol_chord), js(c.lock_screen_off), c.lock_delay_sec,
+        json_escape(c.secret_code).c_str(), json_escape(c.vault_pkg).c_str(), vpkgs.size(),
+        js(is_watch_running()), js(nya_ok));
     return 0;
 }
 
@@ -625,74 +702,42 @@ int cmd_unlock(const Config& c) {
         std::printf("{\"ok\":false,\"error\":\"user_not_found\"}\n");
         return 1;
     }
-    std::string ubuf = std::to_string(c.hidden_uid);
-    int rc = 0;
-    std::string res = run_privtool({"unlock", ubuf.c_str()}, &rc, true);
-    if (rc != 0 || parse_kv_int(res, "unlocked", 0) == 0) {
-        run_capture({"am", "start-user", "-w", ubuf.c_str(), nullptr});
-        res = run_privtool({"status", ubuf.c_str()}, &rc);
-    }
-    int running = parse_kv_int(res, "running", 0);
-    int unlocked = parse_kv_int(res, "unlocked", 0);
-    int quiet = parse_kv_int(res, "quiet", 0);
-    int ce_unlocked = parse_kv_int(res, "ce_unlocked", 0);
-    bool ok = (unlocked != 0 && ce_unlocked != 0);
-    if (ok) {
-        mark_session_active(true);
-        sync_session_guard(c, true);
-    }
+    const SlotState s = unlock_slot(c);
+    const bool ok = s.ready();
+    if (ok) begin_session(c);
     std::printf(
         "{\"ok\":%s,\"hidden_uid\":%d,\"running\":%s,\"unlocked\":%s,"
-        "\"quiet_mode\":%s,\"ce_unlocked\":%s,\"lock_delay_sec\":%d}\n",
-        ok ? "true" : "false", c.hidden_uid,
-        running ? "true" : "false", unlocked ? "true" : "false",
-        quiet ? "true" : "false", ce_unlocked ? "true" : "false",
-        c.lock_delay_sec);
+        "\"quiet_mode\":%s,\"ce_unlocked\":%s,\"lock_screen_off\":%s,\"lock_delay_sec\":%d}\n",
+        js(ok), c.hidden_uid, js(s.running), js(s.unlocked), js(s.quiet), js(s.ce_unlocked),
+        js(c.lock_screen_off), c.lock_delay_sec);
     return ok ? 0 : 1;
 }
 
 int cmd_lock(const Config& c, bool from_vault) {
     if (!user_exists(c.hidden_uid)) {
-        mark_session_active(false);
+        end_session();
         std::printf("{\"ok\":false,\"error\":\"user_not_found\"}\n");
         return 1;
     }
-    std::string ubuf = std::to_string(c.hidden_uid);
-    int rc = 0;
-    std::string res = run_privtool({"status", ubuf.c_str()}, &rc);
-    int running = parse_kv_int(res, "running", 0);
-    int unlocked = parse_kv_int(res, "unlocked", 0);
-    int quiet = parse_kv_int(res, "quiet", 1);
-    int ce_unlocked = parse_kv_int(res, "ce_unlocked", 0);
-    int tasks_removed = 0;
-
-    if (running != 0 || unlocked != 0 || ce_unlocked != 0 || quiet == 0) {
-        res = run_privtool({"lock", ubuf.c_str()}, &rc, true);
-        tasks_removed = parse_kv_int(res, "tasks_removed", 0);
-        if (rc != 0 || parse_kv_int(res, "ce_unlocked", 1) != 0) {
-            run_capture({"am", "stop-user", "-w", "-f", ubuf.c_str(), nullptr});
-            run_privtool({"remove-tasks", ubuf.c_str()});
-            res = run_privtool({"status", ubuf.c_str()}, &rc);
+    std::string raw;
+    const SlotState s = lock_slot(c, &raw);
+    const bool ok = s.locked();
+    // A failed lock keeps the mark, the armed daemon and the service, so the next screen-off (or
+    // the service's own retry) gets another chance instead of leaving the slot open unattended.
+    if (ok) {
+        end_session();
+        // The vault shuts its own service and process down after reading this result; stopping
+        // them from here would kill the caller halfway through.
+        if (!from_vault) {
+            stop_guard_service(c);
+            kill_pkg_processes_no_stop_flag(c.vault_pkg);
         }
-        running = parse_kv_int(res, "running", 0);
-        unlocked = parse_kv_int(res, "unlocked", 0);
-        quiet = parse_kv_int(res, "quiet", 1);
-        ce_unlocked = parse_kv_int(res, "ce_unlocked", 0);
     }
-
-    mark_session_active(false);
-    sync_session_guard(c, false);
-    if (!from_vault) {
-        kill_pkg_processes_no_stop_flag(c.vault_pkg);
-    }
-
-    bool ok = (unlocked == 0 && ce_unlocked == 0);
     std::printf(
         "{\"ok\":%s,\"hidden_uid\":%d,\"tasks_removed\":%d,"
         "\"running\":%s,\"unlocked\":%s,\"quiet_mode\":%s,\"ce_unlocked\":%s}\n",
-        ok ? "true" : "false", c.hidden_uid, tasks_removed,
-        running ? "true" : "false", unlocked ? "true" : "false",
-        quiet ? "true" : "false", ce_unlocked ? "true" : "false");
+        js(ok), c.hidden_uid, parse_kv_int(raw, "tasks_removed", 0),
+        js(s.running), js(s.unlocked), js(s.quiet), js(s.ce_unlocked));
     return ok ? 0 : 1;
 }
 
@@ -706,24 +751,11 @@ int cmd_boot_guard(const Config& c) {
         std::printf("{\"ok\":true,\"guarded\":false,\"reason\":\"active_session\"}\n");
         return 0;
     }
-    std::string ubuf = std::to_string(c.hidden_uid);
-    int rc = 0;
-    std::string st = run_privtool({"status", ubuf.c_str()}, &rc);
-    int running = parse_kv_int(st, "running", 0);
-    int unlocked = parse_kv_int(st, "unlocked", 0);
-    int quiet = parse_kv_int(st, "quiet", 1);
-    int ce_unlocked = parse_kv_int(st, "ce_unlocked", 0);
-    bool guarded = false;
-    if (running != 0 || unlocked != 0 || ce_unlocked != 0 || quiet == 0) {
-        guarded = true;
-        run_privtool({"lock", ubuf.c_str()}, &rc, true);
-        if (rc != 0 || parse_kv_int(run_privtool({"status", ubuf.c_str()}), "ce_unlocked", 1) != 0) {
-            run_capture({"am", "stop-user", "-w", "-f", ubuf.c_str(), nullptr});
-            run_privtool({"remove-tasks", ubuf.c_str()});
-        }
-    }
-    std::printf("{\"ok\":true,\"guarded\":%s}\n", guarded ? "true" : "false");
-    return 0;
+    std::string raw;
+    const SlotState s = lock_slot(c, &raw);
+    std::printf("{\"ok\":%s,\"guarded\":%s}\n", js(s.locked()),
+                js(parse_kv_int(raw, "noop", 0) == 0));
+    return s.locked() ? 0 : 1;
 }
 
 int cmd_open_vault(const Config& c) {
@@ -732,7 +764,7 @@ int cmd_open_vault(const Config& c) {
     std::string out = run_capture({"am", "start", "-n", comp.c_str(), "--user", "0",
                                    "-f", "0x14000000", nullptr},
                                   &rc);
-    std::printf("{\"ok\":%s,\"component\":%s}\n",
+    std::printf("{\"ok\":%s,\"match\":true,\"component\":%s}\n",
                 (rc == 0) ? "true" : "false", json_escape(comp).c_str());
     return rc == 0 ? 0 : 1;
 }
@@ -743,15 +775,14 @@ int cmd_launch(const Config& c, const std::string& pkg) {
         return 1;
     }
     std::string ubuf = std::to_string(c.hidden_uid);
-    std::string st = run_privtool({"status", ubuf.c_str()});
-    if (parse_kv_int(st, "unlocked", 0) == 0 || parse_kv_int(st, "ce_unlocked", 0) == 0) {
-        std::string ures = run_privtool({"unlock", ubuf.c_str()}, nullptr, true);
-        if (parse_kv_int(ures, "unlocked", 0) == 0) {
-            run_capture({"am", "start-user", "-w", ubuf.c_str(), nullptr});
-        }
+    // RUNNING_UNLOCKED implies unlocked CE storage, and asking ActivityManager is a plain native
+    // call: launching from an open vault does not need to start ART at all.
+    const std::string st = run_capture({"am", "get-started-user-state", ubuf.c_str(), nullptr});
+    if (st.find("RUNNING_UNLOCKED") == std::string::npos && !unlock_slot(c).ready()) {
+        std::printf("{\"ok\":false,\"error\":\"unlock_failed\"}\n");
+        return 1;
     }
-    mark_session_active(true);
-    sync_session_guard(c, true);
+    begin_session(c); // also revives SessionGuardService if the ROM killed it
 
     int rc = 0;
     std::string comp = run_capture(
@@ -849,7 +880,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: privctl <init|boot-guard|status|get-config|set-config|provision|"
                      "unlock|lock|open|launch|list-apps|install-existing|install-apk|"
-                     "uninstall-vault|uninstall-host|restart-home|sync-watch>\n");
+                     "uninstall-vault|uninstall-host|restart-home|sync-watch|dial|grant>\n");
         return 2;
     }
 
@@ -857,7 +888,12 @@ int main(int argc, char** argv) {
     const bool need_lock =
         (cmd == "init" || cmd == "boot-guard" || cmd == "provision" || cmd == "unlock" ||
          cmd == "lock" || cmd == "launch" || cmd == "set-config" || cmd == "sync-watch");
-    ScopedFileLock ctl_lock(need_lock ? kCtlLockPath : nullptr);
+    ScopedFileLock ctl_lock(need_lock ? kCtlLockPath : nullptr, kLockWaitSec);
+    // Locking is idempotent and must not be starved by a stuck sibling, so it goes ahead anyway.
+    if (need_lock && !ctl_lock.held() && cmd != "lock") {
+        std::printf("{\"ok\":false,\"error\":\"busy\"}\n");
+        return 1;
+    }
 
     Config cfg = load_config(cmd == "init");
 
@@ -877,7 +913,21 @@ int main(int argc, char** argv) {
         return cmd_boot_guard(cfg);
     }
     if (cmd == "status" || cmd == "get-config") {
-        return cmd_status(cfg);
+        return print_status(cfg, query_slot(cfg));
+    }
+    if (cmd == "dial" && argc >= 3) {
+        // config.conf is the single source of truth for the dialer code. Opening the gate from here
+        // also avoids Android's and HyperOS's background-activity-start restrictions.
+        if (cfg.secret_code != argv[2]) {
+            std::printf("{\"ok\":true,\"match\":false}\n");
+            return 0;
+        }
+        return cmd_open_vault(cfg);
+    }
+    if (cmd == "grant") {
+        ensure_vault_permissions(cfg);
+        std::printf("{\"ok\":true}\n");
+        return 0;
     }
     if (cmd == "provision") {
         return cmd_provision(cfg);
@@ -906,7 +956,8 @@ int main(int argc, char** argv) {
         std::string ubuf = std::to_string(cfg.hidden_uid);
         int rc = 0;
         std::string out = run_capture(
-            {"pm", "install-existing", "--user", ubuf.c_str(), "--wait", argv[2], nullptr}, &rc);
+            {"pm", "install-existing", "--user", ubuf.c_str(), "--wait", argv[2], nullptr}, &rc,
+            kInstallTimeoutMs);
         std::string chk = run_capture(
             {"pm", "list", "packages", "--user", ubuf.c_str(), argv[2], nullptr});
         std::string needle = std::string("package:") + argv[2];
@@ -931,7 +982,7 @@ int main(int argc, char** argv) {
         std::string ubuf = std::to_string(cfg.hidden_uid);
         int rc = 0;
         std::string out = run_capture(
-            {"pm", "install", "-r", "--user", ubuf.c_str(), argv[2], nullptr}, &rc);
+            {"pm", "install", "-r", "--user", ubuf.c_str(), argv[2], nullptr}, &rc, kInstallTimeoutMs);
         bool ok = (rc == 0 && out.find("Success") != std::string::npos);
         std::printf("{\"ok\":%s,\"out\":%s}\n", ok ? "true" : "false", json_escape(out).c_str());
         return ok ? 0 : 1;
@@ -943,7 +994,8 @@ int main(int argc, char** argv) {
         }
         std::string ubuf = std::to_string(cfg.hidden_uid);
         int rc = 0;
-        std::string out = run_capture({"pm", "uninstall", "--user", ubuf.c_str(), argv[2], nullptr}, &rc);
+        std::string out = run_capture({"pm", "uninstall", "--user", ubuf.c_str(), argv[2], nullptr}, &rc,
+                                      kInstallTimeoutMs);
         bool ok = (rc == 0 && out.find("Success") != std::string::npos);
         std::printf("{\"ok\":%s,\"out\":%s}\n", ok ? "true" : "false", json_escape(out).c_str());
         return ok ? 0 : 1;
@@ -966,19 +1018,22 @@ int main(int argc, char** argv) {
             }
         }
         int rc = 0;
-        std::string out = run_capture({"pm", "uninstall", "--user", "0", argv[2], nullptr}, &rc);
+        std::string out = run_capture({"pm", "uninstall", "--user", "0", argv[2], nullptr}, &rc,
+                                      kInstallTimeoutMs);
         bool ok = (rc == 0 && out.find("Success") != std::string::npos);
         std::printf("{\"ok\":%s,\"out\":%s}\n", ok ? "true" : "false", json_escape(out).c_str());
         return ok ? 0 : 1;
     }
     if (cmd == "set-config" && argc >= 3) {
-        bool old_watch = (cfg.vol_chord || cfg.lock_screen_off);
+        const bool old_cloak = cfg.cloak;
+        bool per_proc_given = false;
         for (int i = 2; i < argc; ++i) {
             const char* arg = argv[i];
             const char* eq = std::strchr(arg, '=');
             if (!eq) continue;
             std::string k(arg, static_cast<size_t>(eq - arg));
             std::string v(eq + 1);
+            if (k.rfind("cloak_", 0) == 0) per_proc_given = true;
             if (k == "hidden_uid") {
                 int u = std::atoi(v.c_str());
                 if (u > 0 && u < 10000) cfg.hidden_uid = u;
@@ -1001,20 +1056,26 @@ int main(int argc, char** argv) {
                 cfg.vault_pkg = v;
             }
         }
+        // Older vault builds cleared all five per-process switches together with the master switch.
+        // Turning the master back on by itself must not come back as "on, but filtering nothing".
+        if (cfg.cloak && !old_cloak && !per_proc_given && !cfg.cloak_home && !cfg.cloak_resolver &&
+            !cfg.cloak_installer && !cfg.cloak_systemui && !cfg.cloak_seccenter) {
+            cfg.cloak_home = cfg.cloak_resolver = cfg.cloak_installer = true;
+            cfg.cloak_systemui = cfg.cloak_seccenter = true;
+        }
         if (!save_config(cfg)) {
             std::printf("{\"ok\":false,\"error\":\"save_failed\"}\n");
             return 1;
         }
-        bool new_watch = (cfg.vol_chord || cfg.lock_screen_off);
-        if (new_watch != old_watch) {
-            if (new_watch) start_watch();
-            else stop_watch();
+        if (cfg.vol_chord || cfg.lock_screen_off) {
+            start_watch();
+            signal_watch(SIGHUP); // open or close the volume-key devices to match vol_chord
+        } else {
+            stop_watch();
         }
-        std::string st = run_privtool({"status", std::to_string(cfg.hidden_uid).c_str()});
-        if (parse_kv_int(st, "running", 0) != 0) {
-            sync_session_guard(cfg, true);
-        }
-        return cmd_status(cfg);
+        const SlotState st = query_slot(cfg);
+        if (st.ready()) begin_session(cfg);
+        return print_status(cfg, st);
     }
     if (cmd == "restart-home") {
         run_capture({"killall", "com.android.intentresolver", nullptr});

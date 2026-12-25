@@ -204,7 +204,7 @@
     ];
     const st = await runCtl('set-config', args);
     renderStatus(st);
-    toast('策略已保存');
+    toast(st.ok ? '策略已保存' : '保存失败');
   });
   $('btnRestartHome').addEventListener('click', async () => {
     await runCtl('restart-home');

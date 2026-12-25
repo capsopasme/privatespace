@@ -75,7 +75,8 @@ foreach ($Abi in $Abis) {
 # 3. Package KSU flashable zip cleanly with Unix modes & forward slashes
 $DistDir = Join-Path $Root "dist"
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
-$ZipOut = Join-Path $DistDir "PrivSpace-v1.0.0.zip"
+$Version = ((Get-Content (Join-Path $ModDir "module.prop")) -match "^version=")[0] -replace "^version=", ""
+$ZipOut = Join-Path $DistDir "PrivSpace-$Version.zip"
 if (Test-Path $ZipOut) { Remove-Item -Force $ZipOut }
 
 Write-Host "==> Packaging $ZipOut"
