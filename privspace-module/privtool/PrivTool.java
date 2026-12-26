@@ -61,14 +61,28 @@ public final class PrivTool {
         return (r instanceof Integer) ? (Integer) r : -1;
     }
 
+    private static final int FLAG_MANAGED_PROFILE = 0x20; // UserInfo.FLAG_MANAGED_PROFILE
+
+    /**
+     * True, after telling the caller, if `uid` is not a managed profile. Anything else (the owner's
+     * other users, XSpace) must never be stopped or restricted because of a wrong id in the config.
+     */
+    private static boolean reportAbsent(Object um, int uid) throws Exception {
+        Object info = um.getClass().getMethod("getUserInfo", int.class).invoke(um, uid);
+        if (info != null && (readIntField(info, "flags", 0) & FLAG_MANAGED_PROFILE) != 0) return false;
+        System.out.println("absent=1");
+        return true;
+    }
+
     private static int cmdStatus(int uid) throws Exception {
         Object um = getStub("user", "android.os.IUserManager$Stub");
+        if (reportAbsent(um, uid)) return 0;
         Object sm = getStub("mount", "android.os.storage.IStorageManager$Stub");
 
-        boolean running = callBool(um, "isUserRunning", new Class[]{int.class}, uid);
-        boolean unlocked = callBool(um, "isUserUnlocked", new Class[]{int.class}, uid);
-        boolean quiet = callBool(um, "isQuietModeEnabled", new Class[]{int.class}, uid);
-        boolean ceUnlocked = callBool(sm, "isCeStorageUnlocked", new Class[]{int.class}, uid);
+        boolean running = callBool(um, "isUserRunning", new Class<?>[]{int.class}, uid);
+        boolean unlocked = callBool(um, "isUserUnlocked", new Class<?>[]{int.class}, uid);
+        boolean quiet = callBool(um, "isQuietModeEnabled", new Class<?>[]{int.class}, uid);
+        boolean ceUnlocked = callBool(sm, "isCeStorageUnlocked", new Class<?>[]{int.class}, uid);
 
         System.out.println("running=" + (running ? 1 : 0)
                 + " unlocked=" + (unlocked ? 1 : 0)
@@ -79,6 +93,7 @@ public final class PrivTool {
 
     private static int cmdRestrict(int uid) throws Exception {
         Object um = getStub("user", "android.os.IUserManager$Stub");
+        if (reportAbsent(um, uid)) return 1;
         Method setRes = um.getClass().getMethod("setUserRestriction", String.class, boolean.class, int.class);
 
         String[] enableKeys = {
@@ -151,6 +166,10 @@ public final class PrivTool {
         return removed;
     }
 
+    // UserManager.QUIET_MODE_DISABLE_ONLY_IF_CREDENTIAL_NOT_REQUIRED. Without it Android may put its own
+    // "enter your PIN" screen up and open the slot after that, when none of our guards are in place.
+    private static final int QUIET_OFF_WITHOUT_PROMPT = 0x1;
+
     private static boolean tryRequestQuiet(Object um, boolean enable, int uid) {
         String[] callers = new String[]{"android", "com.android.shell", "com.miui.home"};
         for (String pkg : callers) {
@@ -159,7 +178,7 @@ public final class PrivTool {
                         "requestQuietModeEnabled",
                         String.class, boolean.class, int.class, IntentSender.class, int.class
                 );
-                Object r = m.invoke(um, pkg, enable, uid, null, 0);
+                Object r = m.invoke(um, pkg, enable, uid, null, enable ? 0 : QUIET_OFF_WITHOUT_PROMPT);
                 if (r instanceof Boolean && (Boolean) r) {
                     return true;
                 }
@@ -186,40 +205,54 @@ public final class PrivTool {
 
     private static int cmdUnlock(int uid) throws Exception {
         Object um = getStub("user", "android.os.IUserManager$Stub");
+        if (reportAbsent(um, uid)) return 1;
         Object am = getStub("activity", "android.app.IActivityManager$Stub");
         Object sm = getStub("mount", "android.os.storage.IStorageManager$Stub");
 
-        boolean cePre = callBool(sm, "isCeStorageUnlocked", new Class[]{int.class}, uid);
+        boolean cePre = callBool(sm, "isCeStorageUnlocked", new Class<?>[]{int.class}, uid);
         if (!cePre) {
             tryUnifiedUnlock(uid);
         }
 
-        boolean quiet = callBool(um, "isQuietModeEnabled", new Class[]{int.class}, uid);
+        boolean quiet = callBool(um, "isQuietModeEnabled", new Class<?>[]{int.class}, uid);
         if (quiet) {
             tryRequestQuiet(um, false, uid);
+            if (callBool(um, "isQuietModeEnabled", new Class<?>[]{int.class}, uid)) {
+                // Refused: the profile's key is no longer cached, which takes a PIN/pattern unlock of
+                // the phone to fix (after a reboot, or a week without one).
+                boolean ce = callBool(sm, "isCeStorageUnlocked", new Class<?>[]{int.class}, uid);
+                System.out.println("ok=0 need_credential=1 running=0 unlocked=0 quiet=1 ce_unlocked="
+                        + (ce ? 1 : 0));
+                return 1;
+            }
         }
 
-        boolean unlocked = callBool(um, "isUserUnlocked", new Class[]{int.class}, uid);
-        boolean ceUnlocked = callBool(sm, "isCeStorageUnlocked", new Class[]{int.class}, uid);
+        boolean unlocked = callBool(um, "isUserUnlocked", new Class<?>[]{int.class}, uid);
+        boolean ceUnlocked = callBool(sm, "isCeStorageUnlocked", new Class<?>[]{int.class}, uid);
         if (!unlocked || !ceUnlocked) {
+            // Needed when quiet mode was off already. Not startUserInBackground(): for a profile that
+            // means "started, but invisible", and invisible users get no toasts and the like.
             try {
-                callBool(am, "startUserInBackground", new Class[]{int.class}, uid);
-            } catch (Throwable ignored) {}
+                callBool(am, "startProfile", new Class<?>[]{int.class}, uid);
+            } catch (Throwable t) {
+                Throwable cause = t.getCause() != null ? t.getCause() : t;
+                System.err.println("startProfile=" + cause.getClass().getSimpleName() + ":" + cause.getMessage());
+            }
 
             long deadline = System.nanoTime() + 4_000_000_000L;
             while (System.nanoTime() < deadline) {
-                unlocked = callBool(um, "isUserUnlocked", new Class[]{int.class}, uid);
-                ceUnlocked = callBool(sm, "isCeStorageUnlocked", new Class[]{int.class}, uid);
-                quiet = callBool(um, "isQuietModeEnabled", new Class[]{int.class}, uid);
+                unlocked = callBool(um, "isUserUnlocked", new Class<?>[]{int.class}, uid);
+                ceUnlocked = callBool(sm, "isCeStorageUnlocked", new Class<?>[]{int.class}, uid);
+                quiet = callBool(um, "isQuietModeEnabled", new Class<?>[]{int.class}, uid);
                 if (unlocked && ceUnlocked && !quiet) break;
                 Thread.sleep(50);
             }
         }
 
-        boolean running = callBool(um, "isUserRunning", new Class[]{int.class}, uid);
-        quiet = callBool(um, "isQuietModeEnabled", new Class[]{int.class}, uid);
-        unlocked = callBool(um, "isUserUnlocked", new Class[]{int.class}, uid);
-        ceUnlocked = callBool(sm, "isCeStorageUnlocked", new Class[]{int.class}, uid);
+        boolean running = callBool(um, "isUserRunning", new Class<?>[]{int.class}, uid);
+        quiet = callBool(um, "isQuietModeEnabled", new Class<?>[]{int.class}, uid);
+        unlocked = callBool(um, "isUserUnlocked", new Class<?>[]{int.class}, uid);
+        ceUnlocked = callBool(sm, "isCeStorageUnlocked", new Class<?>[]{int.class}, uid);
 
         System.out.println("ok=" + ((unlocked && ceUnlocked && !quiet) ? 1 : 0)
                 + " running=" + (running ? 1 : 0)
@@ -231,53 +264,71 @@ public final class PrivTool {
 
     private static int cmdLock(int uid) throws Exception {
         Object um = getStub("user", "android.os.IUserManager$Stub");
+        if (reportAbsent(um, uid)) return 1;
         Object am = getStub("activity", "android.app.IActivityManager$Stub");
         Object sm = getStub("mount", "android.os.storage.IStorageManager$Stub");
 
-        boolean running = callBool(um, "isUserRunning", new Class[]{int.class}, uid);
-        boolean unlocked = callBool(um, "isUserUnlocked", new Class[]{int.class}, uid);
-        boolean quiet = callBool(um, "isQuietModeEnabled", new Class[]{int.class}, uid);
-        boolean ceUnlocked = callBool(sm, "isCeStorageUnlocked", new Class[]{int.class}, uid);
+        boolean running = callBool(um, "isUserRunning", new Class<?>[]{int.class}, uid);
+        boolean unlocked = callBool(um, "isUserUnlocked", new Class<?>[]{int.class}, uid);
+        boolean quiet = callBool(um, "isQuietModeEnabled", new Class<?>[]{int.class}, uid);
+        boolean ceUnlocked = callBool(sm, "isCeStorageUnlocked", new Class<?>[]{int.class}, uid);
 
         if (!running && !unlocked && !ceUnlocked && quiet) {
             int tasksRemoved = removeTasksForUser(uid);
-            System.out.println("ok=1 tasks_removed=" + tasksRemoved
+            System.out.println("ok=1 noop=1 tasks_removed=" + tasksRemoved
                     + " running=0 unlocked=0 quiet=1 ce_unlocked=0");
             return 0;
         }
 
-        // Request quiet mode first so Android stops the profile cleanly before force-stopping
-        tryRequestQuiet(um, true, uid);
+        // The user is not running but its key is still loaded: a restart of the framework (soft reboot)
+        // during a session leaves it like this, because vold keeps running. stopUser() does nothing
+        // for a user that is not started, so its storage has to be locked directly further down.
+        final boolean notStarted = !running && !unlocked;
 
-        long quietWaitEnd = System.nanoTime() + 650_000_000L;
+        // Request quiet mode first so Android stops the profile cleanly before force-stopping
+        boolean quietOk = tryRequestQuiet(um, true, uid);
+
+        long quietWaitEnd = System.nanoTime() + (quietOk ? 650_000_000L : 0L);
         while (System.nanoTime() < quietWaitEnd) {
-            running = callBool(um, "isUserRunning", new Class[]{int.class}, uid);
-            unlocked = callBool(um, "isUserUnlocked", new Class[]{int.class}, uid);
-            quiet = callBool(um, "isQuietModeEnabled", new Class[]{int.class}, uid);
-            ceUnlocked = callBool(sm, "isCeStorageUnlocked", new Class[]{int.class}, uid);
+            running = callBool(um, "isUserRunning", new Class<?>[]{int.class}, uid);
+            unlocked = callBool(um, "isUserUnlocked", new Class<?>[]{int.class}, uid);
+            quiet = callBool(um, "isQuietModeEnabled", new Class<?>[]{int.class}, uid);
+            ceUnlocked = callBool(sm, "isCeStorageUnlocked", new Class<?>[]{int.class}, uid);
             if (!running && !unlocked && !ceUnlocked && quiet) break;
             Thread.sleep(50);
         }
 
         int tasksRemoved = removeTasksForUser(uid);
 
-        if (running || unlocked || ceUnlocked) {
+        if ((running || unlocked || ceUnlocked) && !notStarted) {
             try {
                 Class<?> cbCls = Class.forName("android.app.IStopUserCallback");
-                callInt(am, "stopUser", new Class[]{int.class, boolean.class, cbCls}, uid, Boolean.TRUE, null);
+                callInt(am, "stopUser", new Class<?>[]{int.class, boolean.class, cbCls}, uid, Boolean.TRUE, null);
             } catch (Throwable ignored) {}
 
+            // stopUser() does not touch quiet mode, so waiting for it here would only burn the
+            // full timeout (under a wakelock) whenever the quiet request above was refused.
             long deadline = System.nanoTime() + 3_500_000_000L;
             while (System.nanoTime() < deadline) {
-                running = callBool(um, "isUserRunning", new Class[]{int.class}, uid);
-                unlocked = callBool(um, "isUserUnlocked", new Class[]{int.class}, uid);
-                quiet = callBool(um, "isQuietModeEnabled", new Class[]{int.class}, uid);
-                ceUnlocked = callBool(sm, "isCeStorageUnlocked", new Class[]{int.class}, uid);
-                if (!running && !unlocked && !ceUnlocked && quiet) break;
+                running = callBool(um, "isUserRunning", new Class<?>[]{int.class}, uid);
+                unlocked = callBool(um, "isUserUnlocked", new Class<?>[]{int.class}, uid);
+                ceUnlocked = callBool(sm, "isCeStorageUnlocked", new Class<?>[]{int.class}, uid);
+                if (!running && !unlocked && !ceUnlocked) break;
                 Thread.sleep(50);
             }
 
+            quiet = callBool(um, "isQuietModeEnabled", new Class<?>[]{int.class}, uid);
             tasksRemoved += removeTasksForUser(uid);
+        }
+
+        if (!running && !unlocked && ceUnlocked) {
+            try {
+                sm.getClass().getMethod("lockCeStorage", int.class).invoke(sm, uid);
+                ceUnlocked = callBool(sm, "isCeStorageUnlocked", new Class<?>[]{int.class}, uid);
+            } catch (Throwable t) {
+                Throwable cause = t.getCause() != null ? t.getCause() : t;
+                System.err.println("lockCe=" + cause.getClass().getSimpleName() + ":" + cause.getMessage());
+            }
         }
 
         System.out.println("ok=" + ((!unlocked && !ceUnlocked) ? 1 : 0)

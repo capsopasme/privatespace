@@ -6,3 +6,4 @@ local.properties
 privspace-module/dist/
 privspace-module/module/bin/
 privspace-module/module/zygisk/
+__pycache__/

@@ -11,7 +11,7 @@
     <div class="header-inner">
       <div>
         <div class="brand-title">SYSCAL</div>
-        <div class="brand-sub" id="subStatus">HyperOS 3 · Slot 11</div>
+        <div class="brand-sub" id="subStatus">HyperOS 3</div>
       </div>
       <span class="pill pill-muted" id="ceBadge">检测中</span>
     </div>
@@ -29,7 +29,10 @@
           <button class="btn btn-primary btn-sm" id="btnRefresh">刷新</button>
         </div>
         <div class="chips" id="statusChips"></div>
-        <div class="action-row">
+        <div class="action-row" id="slotSetup" hidden>
+          <button class="btn btn-primary btn-grow" id="btnCreateSlot">创建槽位</button>
+        </div>
+        <div class="action-row" id="slotActions">
           <button class="btn btn-primary btn-grow" id="btnOpenVault">打开控制台</button>
           <button class="btn btn-secondary" id="btnUnlock">唤醒槽位</button>
           <button class="btn btn-danger" id="btnLock">挂起槽位</button>
@@ -81,7 +84,7 @@
       <div class="card">
         <div class="row">
           <div class="row-text">
-            <div class="row-title">全局过滤 User 11 视图条目</div>
+            <div class="row-title">从系统界面隐藏容器</div>
             <div class="muted">不注入 system_server 与第三方/银行应用</div>
           </div>
           <label class="switch">
@@ -110,21 +113,31 @@
           <label class="switch"><input type="checkbox" id="swCloakSecCenter" /><span class="slider"></span></label>
         </div>
         <div class="action-row">
-          <button class="btn btn-secondary btn-block" id="btnRestartHome">重载系统桌面以立即生效</button>
+          <button class="btn btn-secondary btn-block" id="btnRestartHome">重载系统界面以立即生效</button>
+        </div>
+      </div>
+
+      <div id="slotDanger" hidden>
+        <div class="section-label">删除</div>
+        <div class="card">
+          <div class="muted">卸载本模块不会删除槽位，它会重新显示为普通的工作资料。不再需要时，请先在这里删除。</div>
+          <div class="action-row">
+            <button class="btn btn-danger btn-block" id="btnRemoveSlot">删除槽位和其中的全部数据</button>
+          </div>
         </div>
       </div>
     </section>
 
     <section class="tab-panel" id="tab-apps">
       <div class="section-label-row">
-        <span class="section-label">容器内应用 (Slot 11)</span>
+        <span class="section-label">容器内应用</span>
         <button class="btn btn-ghost btn-sm" id="btnReloadApps">刷新列表</button>
       </div>
       <div class="card card-list" id="vaultAppsBox">
         <div class="empty-state">加载中...</div>
       </div>
 
-      <div class="section-label">从主系统克隆至 Slot 11 (User 0)</div>
+      <div class="section-label">从主系统克隆到容器</div>
       <div class="card">
         <input type="text" id="searchHost" class="mono-input" placeholder="过滤包名..." />
       </div>
@@ -138,6 +151,18 @@
     <button class="nav-btn active" data-tab="home">控制台</button>
     <button class="nav-btn" data-tab="apps">实例管理</button>
   </nav>
+
+  <div class="overlay" id="confirmBox" hidden>
+    <div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirmTitle">
+      <div class="card-title" id="confirmTitle"></div>
+      <div class="dialog-text" id="confirmText"></div>
+      <input type="text" id="confirmInput" class="mono-input" autocomplete="off" hidden />
+      <div class="action-row">
+        <button class="btn btn-secondary btn-grow" id="confirmCancel">取消</button>
+        <button class="btn btn-danger btn-grow" id="confirmOk"></button>
+      </div>
+    </div>
+  </div>
 
   <script src="app.js"></script>
 </body>

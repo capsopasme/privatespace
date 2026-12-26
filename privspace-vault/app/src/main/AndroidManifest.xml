@@ -32,6 +32,7 @@
 
         <activity
             android:name=".UnlockActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|uiMode|keyboard|keyboardHidden|navigation|fontScale|density|locale|layoutDirection"
             android:excludeFromRecents="true"
             android:exported="true"
             android:launchMode="singleTask"

@@ -11,15 +11,24 @@ android {
         applicationId = "io.syscal.helper"
         minSdk = 31
         targetSdk = 36
-        versionCode = 100
-        versionName = "1.0.0"
+        versionCode = 120
+        versionName = "1.2.0"
     }
 
-    val ksFile = file("C:/Android/.android/debug.keystore")
+    // CI passes the release key in through the environment. Locally the debug keystore does.
+    val ciKeystore = System.getenv("KEYSTORE_FILE")?.takeIf { it.isNotEmpty() }?.let(::file)
+    val localKeystore = file("C:/Android/.android/debug.keystore")
     signingConfigs {
-        if (ksFile.exists()) {
-            create("localRelease") {
-                storeFile = ksFile
+        if (ciKeystore != null) {
+            create("installed") {
+                storeFile = ciKeystore
+                storePassword = System.getenv("KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("KEY_ALIAS")
+                keyPassword = System.getenv("KEY_PASSWORD")
+            }
+        } else if (localKeystore.exists()) {
+            create("installed") {
+                storeFile = localKeystore
                 storePassword = "android"
                 keyAlias = "androiddebugkey"
                 keyPassword = "android"
@@ -34,10 +43,12 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            if (ksFile.exists()) {
-                signingConfig = signingConfigs.getByName("localRelease")
-            }
+            signingConfig = signingConfigs.findByName("installed") ?: signingConfigs.getByName("debug")
         }
+    }
+
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
     }
 
     compileOptions {
@@ -58,4 +69,16 @@ dependencies {
     implementation(libs.material)
     implementation(libs.androidx.activity)
     implementation(libs.androidx.biometric)
+    implementation(libs.androidx.recyclerview)
+
+    testImplementation(libs.junit)
+    testImplementation(libs.robolectric)
+}
+
+// RootBridge runs "su" from the PATH: give the tests one that only pretends (needs a Unix shell).
+tasks.withType<Test>().configureEach {
+    environment("FAKE_SU", layout.buildDirectory.dir("fake-su").get().asFile.path)
+    environment("PATH", file("src/test/bin").path + File.pathSeparator + System.getenv("PATH"))
+    maxParallelForks = 1
+    testLogging { events("failed"); exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL }
 }

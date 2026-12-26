@@ -37,7 +37,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="2dp"
-                android:text="Slot 11 · 活动态"
+                android:text="活动态"
                 android:textColor="#2AC769"
                 android:textSize="12sp" />
         </LinearLayout>
@@ -115,7 +115,7 @@
                 android:id="@+id/btnPickApk"
                 android:layout_width="match_parent"
                 android:layout_height="46dp"
-                android:text="安装本地 APK 到 Slot 11"
+                android:text="安装本地 APK 到容器"
                 app:cornerRadius="12dp" />
 
             <EditText
@@ -132,16 +132,20 @@
                 android:textColorHint="#6E778B"
                 android:textSize="14sp" />
 
-            <ScrollView
+            <TextView
+                android:id="@+id/tvHostEmpty"
                 android:layout_width="match_parent"
-                android:layout_height="match_parent">
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:paddingVertical="16dp"
+                android:textColor="#8B94A8"
+                android:visibility="gone" />
 
-                <LinearLayout
-                    android:id="@+id/listHostContainer"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:orientation="vertical" />
-            </ScrollView>
+            <androidx.recyclerview.widget.RecyclerView
+                android:id="@+id/listHost"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:scrollbars="vertical" />
         </LinearLayout>
 
         <!-- Tab 2: Settings -->

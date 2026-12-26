@@ -1,23 +1,33 @@
 #!/system/bin/sh
 MODDIR=${0%/*}
+CTL="$MODDIR/bin/privctl"
+[ -x "$CTL" ] || exit 0
 
-# Early guard before keyguard unlock: re-lock slot if dirty reboot left it awake
+# 上次关机时会话没关的话，槽位会随主空间一起启动。尽量赶在解锁手机之前把它锁回去；
+# 已有会话时 boot-guard 自己会跳过。
+guarded=false
 i=0
-while [ $i -lt 30 ]; do
-  if pm list users >/dev/null 2>&1; then
-    break
-  fi
+while [ $i -lt 60 ]; do
+  case "$(pm list users 2>/dev/null)" in
+    *"UserInfo{0:"*)
+      "$CTL" boot-guard >/dev/null 2>&1 && guarded=true
+      break
+      ;;
+  esac
   i=$((i + 1))
   sleep 1
 done
-if [ -x "$MODDIR/bin/privctl" ] && [ ! -e /dev/.priv_active ]; then
-  "$MODDIR/bin/privctl" boot-guard >/dev/null 2>&1
-fi
 
 while [ "$(getprop sys.boot_completed)" != "1" ]; do
   sleep 2
 done
 
-if [ -x "$MODDIR/bin/privctl" ]; then
-  "$MODDIR/bin/privctl" init >/dev/null 2>&1
-fi
+# 启动早期系统服务可能还没就绪，那次没锁成就在开机完成后补上。
+i=0
+while [ "$guarded" = false ] && [ $i -lt 5 ]; do
+  "$CTL" boot-guard >/dev/null 2>&1 && guarded=true && break
+  i=$((i + 1))
+  sleep 5
+done
+
+"$CTL" init >/dev/null 2>&1

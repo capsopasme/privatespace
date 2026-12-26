@@ -1,0 +1,6 @@
+#!/bin/sh
+# Stand-in for su during unit tests: logs the privctl subcommand and prints the prepared answer.
+sub=$(printf '%s' "$2" | sed -n "s/.*\"\$CTL\" '\([a-z-]*\)'.*/\1/p")
+echo "$sub" >> "$FAKE_SU/log"
+[ -f "$FAKE_SU/$sub.delay" ] && sleep "$(cat "$FAKE_SU/$sub.delay")"
+cat "$FAKE_SU/$sub" 2>/dev/null
