@@ -72,38 +72,7 @@ foreach ($Abi in $Abis) {
     }
 }
 
-# 3. Package KSU flashable zip cleanly with Unix modes & forward slashes
+# 3. Package KSU flashable zip (Unix modes, forward slashes)
 $DistDir = Join-Path $Root "dist"
-New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
-$Version = ((Get-Content (Join-Path $ModDir "module.prop")) -match "^version=")[0] -replace "^version=", ""
-$ZipOut = Join-Path $DistDir "PrivSpace-$Version.zip"
-if (Test-Path $ZipOut) { Remove-Item -Force $ZipOut }
-
-Write-Host "==> Packaging $ZipOut"
-$PyScript = @"
-import os, zipfile, time
-
-mod_dir = r'''$ModDir'''
-zip_out = r'''$ZipOut'''
-
-exec_names = {'post-fs-data.sh', 'service.sh', 'action.sh', 'customize.sh', 'uninstall.sh', 'update-binary', 'privctl', 'privwatch'}
-
-with zipfile.ZipFile(zip_out, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-    for root, dirs, files in os.walk(mod_dir):
-        dirs.sort()
-        files.sort()
-        for f in files:
-            full = os.path.join(root, f)
-            rel = os.path.relpath(full, mod_dir).replace(os.sep, '/')
-            is_exec = (f in exec_names)
-            mode = 0o755 if is_exec else 0o644
-            zi = zipfile.ZipInfo(rel, date_time=(2026, 12, 14, 12, 0, 0))
-            zi.external_attr = ((0o100000 | mode) << 16)
-            data = open(full, 'rb').read()
-            if rel.endswith('.sh') or f in {'module.prop', 'update-binary', 'updater-script'}:
-                data = data.replace(b'\r\n', b'\n')
-            zf.writestr(zi, data)
-print('PACKAGED:', zip_out, os.path.getsize(zip_out))
-"@
-$PyScript | python -
+& python (Join-Path $Root "tools\package_module.py") $ModDir $DistDir
 if ($LASTEXITCODE -ne 0) { throw "Packaging zip failed" }
