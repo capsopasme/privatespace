@@ -17,6 +17,7 @@
 #include <sys/timerfd.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #ifndef KEY_SLEEP
@@ -42,6 +43,14 @@ constexpr int kChordHoldMs = 650;
 // active this long after the moment the service should have locked it.
 constexpr int kGuardGraceMs = 2500;
 constexpr int kBusyRetryMs = 2000;
+constexpr int kMaxBusyRounds = 15; // privctl bounds its own runtime, 30 s is longer than any lock
+// privctl reports success with SIGUSR2. Without it, look again and retry: three times right away with
+// the SoC kept awake, then a few more times far apart, so a slot that will not lock costs nothing.
+constexpr int kVerifyMs = 5000;
+constexpr int kFastAttempts = 3;
+constexpr int kSlowRetryMs = 600000;
+constexpr int kMaxAttempts = 9;
+constexpr int kDumpTimeoutMs = 4000;
 constexpr int kMaxSleepFds = 4;
 
 int g_wake_pipe[2] = {-1, -1};
@@ -264,11 +273,18 @@ void screen_waiter_disable() {
     pthread_mutex_unlock(&g_screen.mu);
 }
 
+int64_t now_ms() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000 + ts.tv_nsec / 1000000;
+}
+
 // Authoritative but expensive (forks dumpsys). A dark panel alone does not mean the device is
 // asleep: the proximity sensor blanks it during calls while mWakefulness stays Awake.
-bool is_device_awake(bool default_on) {
+enum class Awake { kNo, kYes, kUnknown };
+Awake query_awake() {
     int pfd[2]{-1, -1};
-    if (pipe2(pfd, O_CLOEXEC) != 0) return default_on;
+    if (pipe2(pfd, O_CLOEXEC) != 0) return Awake::kUnknown;
 
     pid_t pid = fork();
     if (pid == 0) {
@@ -281,21 +297,27 @@ bool is_device_awake(bool default_on) {
             if (null_fd > 2) close(null_fd);
         }
         if (pfd[1] > 2) close(pfd[1]);
-        const char* argv[] = {"/system/bin/dumpsys", "power", nullptr};
+        const char* argv[] = {"/system/bin/dumpsys", "-t", "3", "power", nullptr};
         execve("/system/bin/dumpsys", const_cast<char* const*>(argv), environ);
         _exit(127);
     }
     close(pfd[1]);
     if (pid < 0) {
         close(pfd[0]);
-        return default_on;
+        return Awake::kUnknown;
     }
 
     char buf[8192]{};
     size_t len = 0;
-    bool decided = false;
-    bool awake = default_on;
-    while (!decided) {
+    Awake awake = Awake::kUnknown;
+    const int64_t deadline = now_ms() + kDumpTimeoutMs;
+    while (awake == Awake::kUnknown) {
+        // This is the only event loop: a system_server that does not answer must not stop it.
+        const int64_t left = deadline - now_ms();
+        struct pollfd pfd_out = {pfd[0], POLLIN, 0};
+        const int rc = (left > 0) ? poll(&pfd_out, 1, static_cast<int>(left)) : 0;
+        if (rc < 0 && errno == EINTR) continue;
+        if (rc <= 0) break;
         if (len >= sizeof(buf) - 1) {
             constexpr size_t kOverlap = 256;
             memmove(buf, buf + len - kOverlap, kOverlap);
@@ -316,13 +338,12 @@ bool is_device_awake(bool default_on) {
             while (*end && *end != '\n' && *end != '\r' && *end != ' ' && *end != '\t') ++end;
             if (*end != '\0' && end > v) {
                 size_t tok_len = static_cast<size_t>(end - v);
-                awake = (tok_len == 5 && strncmp(v, "Awake", 5) == 0);
-                decided = true;
+                awake = (tok_len == 5 && strncmp(v, "Awake", 5) == 0) ? Awake::kYes : Awake::kNo;
             }
         }
     }
     close(pfd[0]);
-    if (decided) kill(pid, SIGKILL);
+    kill(pid, SIGKILL); // either it said what we need or it never will
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
     return awake;
@@ -502,6 +523,8 @@ int main() {
     bool lock_pending = false;   // tfd_lock is counting down to a fallback check
     bool key_mode = false;       // no screen-state property: watch power/sleep keys instead
     bool key_delay_done = false; // key mode only: lock_delay_sec has already been waited out
+    int lock_attempts = 0;       // privctl runs since the panel went dark
+    int busy_rounds = 0;
     int sleep_fds[kMaxSleepFds]{-1, -1, -1, -1};
 
     auto close_fd = [](int& fd) {
@@ -534,6 +557,7 @@ int main() {
     auto cancel_lock = [&]() {
         lock_pending = false;
         key_delay_done = false;
+        lock_attempts = busy_rounds = 0;
         set_timer_ms(tfd_lock, 0);
         wakelock_release();
     };
@@ -558,6 +582,7 @@ int main() {
 
     auto schedule_lock = [&](int64_t delay_ms) {
         lock_pending = true;
+        lock_attempts = busy_rounds = 0;
         const int64_t total = delay_ms + kGuardGraceMs;
         if (delay_ms <= 0) wakelock_hold(static_cast<int>(total) + 5000);
         set_timer_ms(tfd_lock, total);
@@ -580,14 +605,20 @@ int main() {
             return;
         }
         wakelock_hold(kBusyRetryMs + 10000);
-        if (is_ctl_busy()) { // the service is locking right now, look again when it is done
-            set_timer_ms(tfd_lock, kBusyRetryMs);
-            return;
-        }
-        if (is_device_awake(true)) {
+        // Somebody is locking right now (or still busy with another command), or the power service did
+        // not answer: look again shortly. After 30 s of that the dark panel alone has to do.
+        const bool busy = is_ctl_busy();
+        const Awake awake = busy ? Awake::kUnknown : query_awake();
+        if (awake == Awake::kYes) {
             cancel_lock();
             return;
         }
+        if (awake == Awake::kUnknown && busy_rounds < kMaxBusyRounds) {
+            ++busy_rounds;
+            set_timer_ms(tfd_lock, kBusyRetryMs);
+            return;
+        }
+        busy_rounds = 0;
         const int delay_sec = read_cfg().lock_delay_sec;
         if (key_mode && delay_sec > 0 && !key_delay_done) {
             key_delay_done = true;
@@ -595,10 +626,16 @@ int main() {
             wakelock_release();
             return;
         }
-        lock_pending = false;
-        key_delay_done = false;
-        wakelock_hold(30000); // released by SIGUSR2 once privctl has locked the slot
+        if (lock_attempts >= kMaxAttempts) { // the next screen-off starts over
+            cancel_lock();
+            return;
+        }
+        ++lock_attempts;
         trigger_lock();
+        // Success arrives as SIGUSR2, which disarms and releases the wakelock at once. Otherwise it
+        // runs out by itself.
+        wakelock_hold(kVerifyMs + 5000);
+        set_timer_ms(tfd_lock, lock_attempts < kFastAttempts ? kVerifyMs : kSlowRetryMs);
     };
 
     auto on_chord_state = [&]() {
@@ -632,7 +669,7 @@ int main() {
         }
         if (!g_screen.pi) g_screen.pi = __system_property_find(kScreenStateProp);
         const int state = read_screen_prop(g_screen.pi).state;
-        const bool screen_on = (state > 0) ? is_panel_on(state) : is_device_awake(false);
+        const bool screen_on = (state > 0) ? is_panel_on(state) : (query_awake() == Awake::kYes);
         if (screen_on) launch_vault_unlock();
     };
 
@@ -711,7 +748,12 @@ int main() {
         while (read(g_wake_pipe[0], &tag, 1) == 1) {
             switch (tag) {
                 case kTagArm: arm(); break;
-                case kTagDisarm: disarm(); break;
+                case kTagDisarm:
+                    disarm();
+                    // Disabled + soft reboot does not kill daemons. While a session is open the
+                    // guard stays; once it has been locked there is nothing left to do.
+                    if (is_module_disabled()) stop = true;
+                    break;
                 case kTagReload:
                     sync_volume();
                     if (!read_cfg().lock_screen_off) disarm();
