@@ -8,6 +8,7 @@ import kotlin.concurrent.thread
 data class PrivStatus(
     val ok: Boolean,
     val hiddenUid: Int,
+    val userExists: Boolean,
     val running: Boolean,
     val unlocked: Boolean,
     val quietMode: Boolean,
@@ -36,10 +37,33 @@ data class AppLists(
     val host: List<AppRow>
 )
 
+enum class LockResult {
+    /** privctl confirmed that the slot's storage is locked again. */
+    LOCKED,
+
+    /** The slot no longer exists, so there is nothing left to guard. */
+    GONE,
+
+    /** Still open, worth another try. */
+    FAILED,
+
+    /** No root or no module: trying again right away cannot help. */
+    UNAVAILABLE
+}
+
 object RootBridge {
+
+    // privctl bounds itself (see kSessionBudgetMs, kInstallTimeoutMs). These have to be longer: giving
+    // up first would report a failure while the work is still going on.
+    private const val T_STATUS = 30L
+    private const val T_LOCK = 30L
+    private const val T_UNLOCK = 45L
+    private const val T_INSTALL = 150L
 
     private const val PREFS = "syscal_prefs"
     private const val KEY_CODE = "secret_code"
+    private const val KEY_SLOT = "hidden_uid"
+    private const val KEY_GRANTED = "granted_version"
     private val PKG_RE = Regex("^[A-Za-z0-9_.]+$")
     private val CODE_RE = Regex("^[0-9]{3,16}$")
 
@@ -56,6 +80,15 @@ object RootBridge {
                 .apply()
         }
     }
+
+    /** The slot's user id as of the last answer from privctl. Android assigns it, usually 10 or up. */
+    fun getSlotId(context: Context): Int =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(KEY_SLOT, 11)
+
+    /** The two HyperOS app-ops cannot be read back, so remember that they were set for this version. */
+    fun isGranted(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getInt(KEY_GRANTED, 0) == BuildConfig.VERSION_CODE
 
     fun isValidPkg(pkg: String): Boolean = pkg.length in 3..160 && PKG_RE.matches(pkg) && pkg.contains('.')
 
@@ -120,7 +153,7 @@ object RootBridge {
         return JSONObject().put("ok", false).put("error", raw.ifEmpty { "empty_output" })
     }
 
-    fun status(context: Context): PrivStatus = parseStatus(context, execCtl("status", 20))
+    fun status(context: Context): PrivStatus = parseStatus(context, execCtl(listOf("status"), T_STATUS))
 
     private fun parseStatus(context: Context, result: Pair<Int, String>): PrivStatus {
         val (rc, out) = result
@@ -130,9 +163,14 @@ object RootBridge {
         if (ok && isValidCode(code)) {
             saveSecretCode(context, code)
         }
+        val slot = j.optInt("hidden_uid", -1)
+        if (slot > 0 && slot != getSlotId(context)) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putInt(KEY_SLOT, slot).apply()
+        }
         return PrivStatus(
             ok = ok,
-            hiddenUid = j.optInt("hidden_uid", 11),
+            hiddenUid = if (slot > 0) slot else getSlotId(context),
+            userExists = j.optBoolean("user_exists", true),
             running = j.optBoolean("running", false),
             unlocked = j.optBoolean("unlocked", false),
             quietMode = j.optBoolean("quiet_mode", true),
@@ -142,44 +180,70 @@ object RootBridge {
             lockScreenOff = j.optBoolean("lock_screen_off", true),
             lockDelaySec = j.optInt("lock_delay_sec", 0),
             secretCode = code,
-            appCount = j.optInt("app_count", 0),
+            appCount = j.optInt("app_count", -1), // -1: not counted
             watchRunning = j.optBoolean("watch_running", false),
             nyazygiskOk = j.optBoolean("nyazygisk_ok", false),
             error = j.optString("error", if (ok) "" else out)
         )
     }
 
-    private fun execCtl(subCmd: String, timeoutSec: Long = 15): Pair<Int, String> =
-        execCtl(subCmd.split(' ').filter { it.isNotEmpty() }, timeoutSec)
+    /** Answers with the full status, so that the vault does not have to ask for it again. */
+    fun unlock(context: Context): PrivStatus = parseStatus(context, execCtl(listOf("unlock"), T_UNLOCK))
 
-    fun unlock(): JSONObject = parseJson(execCtl(listOf("unlock"), 30).second)
+    fun lock(): LockResult {
+        val j = parseJson(execCtl(listOf("lock", "--from-vault"), T_LOCK).second)
+        if (j.optBoolean("ok", false) && !j.optBoolean("ce_unlocked", true)) return LockResult.LOCKED
+        return when (j.optString("error")) {
+            "user_not_found" -> LockResult.GONE
+            "su_failed", "module_not_installed" -> LockResult.UNAVAILABLE
+            else -> LockResult.FAILED
+        }
+    }
 
-    /** Returns true only when privctl confirmed that the slot's CE storage is locked again. */
-    fun lock(): Boolean {
-        val j = parseJson(execCtl(listOf("lock", "--from-vault"), 30).second)
-        return j.optBoolean("ok", false) && !j.optBoolean("ce_unlocked", true)
+    /** What to tell the user about a failed command. */
+    fun describe(error: String): String = when (error) {
+        "su_failed" -> "请在 KernelSU Next 中授权本工具 Root 权限后重试"
+        "module_not_installed" -> "未找到模块，请先在 KernelSU Next 中安装并重启手机"
+        "user_not_found" -> "还没有创建槽位，请在 KernelSU Next 中打开本模块的 WebUI，点「创建槽位」"
+        "need_credential" -> "请先锁屏，用锁屏密码（不是指纹）解锁一次手机，再重试"
+        "unlock_failed" -> "槽位没有成功启动，已恢复锁定，请重试"
+        "still_open" -> "槽位仍处于打开状态"
+        "busy" -> "模块正在处理上一个操作，请稍后再试"
+        "timeout" -> "等待超时，请重试"
+        "state_unknown", "system_not_ready" -> "系统暂时没有响应，请稍后再试"
+        "start_failed" -> "应用没有启动"
+        // su prints its own message when it refuses
+        else -> if (error.contains("denied", ignoreCase = true)) describe("su_failed") else error
     }
 
     /**
      * Checks a dialed code against config.conf and opens the gate as root when it matches.
-     * Null means root or the module could not answer.
+     * Null means that it did not happen: no root, no module, or the screen could not be started.
      */
     fun dial(code: String): Boolean? {
-        val j = parseJson(execCtl(listOf("dial", code), 8).second)
-        return if (j.has("match")) j.optBoolean("match") else null
+        // Called from a broadcast receiver, which has 10 s for everything.
+        val j = parseJson(execCtl(listOf("dial", code), 6).second)
+        return when {
+            !j.has("match") -> null
+            !j.optBoolean("match") -> false
+            else -> if (j.optBoolean("ok")) true else null
+        }
     }
 
-    fun grantPermissions() {
-        execCtl(listOf("grant"), 15)
+    fun grantPermissions(context: Context) {
+        if (execCtl(listOf("grant"), T_STATUS).first == 0) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit().putInt(KEY_GRANTED, BuildConfig.VERSION_CODE).apply()
+        }
     }
 
     fun launch(pkg: String): JSONObject {
         if (!isValidPkg(pkg)) return JSONObject().put("ok", false).put("error", "invalid_pkg")
-        return parseJson(execCtl(listOf("launch", pkg), 30).second)
+        return parseJson(execCtl(listOf("launch", pkg), T_UNLOCK).second)
     }
 
     fun listApps(): AppLists {
-        val (rc, out) = execCtl(listOf("list-apps"), 15)
+        val (rc, out) = execCtl(listOf("list-apps"), T_STATUS)
         val j = parseJson(out)
         if (rc != 0 || !j.optBoolean("ok", false)) {
             return AppLists(false, 11, emptyList(), emptyList())
@@ -205,21 +269,21 @@ object RootBridge {
 
     fun installExisting(pkg: String): JSONObject {
         if (!isValidPkg(pkg)) return JSONObject().put("ok", false).put("error", "invalid_pkg")
-        return parseJson(execCtl(listOf("install-existing", pkg), 60).second)
+        return parseJson(execCtl(listOf("install-existing", pkg), T_INSTALL).second)
     }
 
     fun installApkPath(path: String): JSONObject {
-        return parseJson(execCtl(listOf("install-apk", path), 130).second)
+        return parseJson(execCtl(listOf("install-apk", path), T_INSTALL).second)
     }
 
     fun uninstallVault(pkg: String): JSONObject {
         if (!isValidPkg(pkg)) return JSONObject().put("ok", false).put("error", "invalid_pkg")
-        return parseJson(execCtl(listOf("uninstall-vault", pkg), 20).second)
+        return parseJson(execCtl(listOf("uninstall-vault", pkg), T_INSTALL).second)
     }
 
     fun uninstallHost(pkg: String): JSONObject {
         if (!isValidPkg(pkg)) return JSONObject().put("ok", false).put("error", "invalid_pkg")
-        return parseJson(execCtl(listOf("uninstall-host", pkg), 20).second)
+        return parseJson(execCtl(listOf("uninstall-host", pkg), T_INSTALL).second)
     }
 
     fun saveSettings(
@@ -239,10 +303,10 @@ object RootBridge {
             "cloak=${if (cloak) 1 else 0}" // per-process switches belong to the WebUI
         )
         if (isValidCode(secretCode)) args += "secret_code=$secretCode"
-        return parseStatus(context, execCtl(args, 30))
+        return parseStatus(context, execCtl(args, T_UNLOCK))
     }
 
-    fun provision(): JSONObject = parseJson(execCtl(listOf("provision"), 20).second)
+    fun provision(): JSONObject = parseJson(execCtl(listOf("provision"), T_UNLOCK).second)
 
-    fun restartHome(): JSONObject = parseJson(execCtl(listOf("restart-home"), 10).second)
+    fun restartHome(): JSONObject = parseJson(execCtl(listOf("restart-home", "all"), 15).second)
 }

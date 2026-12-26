@@ -10,6 +10,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
 import android.os.UserHandle
 import android.os.UserManager
 import android.provider.Settings
@@ -34,12 +35,21 @@ import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.materialswitch.MaterialSwitch
+import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 
 class VaultActivity : AppCompatActivity() {
+
+    private companion object {
+        const val LISTS_FRESH_MS = 5 * 60_000L
+
+        /** Picked before the process was killed, delivered to a screen that still has to authenticate. */
+        @Volatile
+        var pendingApk: Uri? = null
+    }
 
     private val io = Executors.newSingleThreadExecutor()     // privctl calls, may block for seconds
     private val metaIo = Executors.newSingleThreadExecutor() // labels and icons
@@ -67,24 +77,34 @@ class VaultActivity : AppCompatActivity() {
     private lateinit var etLockDelay: EditText
     private lateinit var etSecretCode: EditText
 
-    private var cachedLists = AppLists(false, 11, emptyList(), emptyList())
+    private lateinit var cachedLists: AppLists
+    private var listsLoadedAt = 0L
     private val hostAdapter = HostAdapter()
     private var hostRowsShown: List<AppRow>? = null // null until the clone tab has been opened
     private var hostTabVisible = false
     private var firstStart = true
+    private var shownStatus: PrivStatus? = null
     private var settingsLoaded = false
+    private var uiReady = false
+    private var gateOpened = false
 
     private val apkPicker = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
-        if (uri != null) installPickedApk(uri)
+        if (uri != null) {
+            if (uiReady) installPickedApk(uri) else pendingApk = uri
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        cachedLists = AppLists(false, RootBridge.getSlotId(this), emptyList(), emptyList())
         if (!UnlockActivity.sessionAuthenticated) {
-            finishAndRemoveTask()
+            // Restored after the process was killed, for example while the file picker was open. Stay
+            // empty: with the slot still open the gate comes first, see onStart() for what follows.
+            if (isSlotUnlocked() == false) finishAndRemoveTask()
             return
         }
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        uiReady = true
         setContentView(R.layout.activity_vault)
 
         tvHeaderStatus = findViewById(R.id.tvHeaderStatus)
@@ -114,6 +134,8 @@ class VaultActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btnRefreshVault).setOnClickListener {
             labels.clear()
             icons.evictAll()
+            hostRowsShown = null // its labels are gone as well
+            if (hostTabVisible) loadHostList()
             reloadAll()
         }
         findViewById<MaterialButton>(R.id.btnPickApk).setOnClickListener {
@@ -123,14 +145,15 @@ class VaultActivity : AppCompatActivity() {
         findViewById<MaterialButton>(R.id.btnProvision).setOnClickListener {
             io.execute {
                 val r = RootBridge.provision()
-                toastOnUi(if (r.optBoolean("ok")) "隔离策略已应用 (禁止跨槽位剪贴板/分享/蓝牙)" else "应用失败")
+                toastOnUi(
+                    if (r.optBoolean("ok")) "隔离策略已应用 (禁止跨槽位剪贴板/分享/蓝牙)"
+                    else "应用失败: ${RootBridge.describe(r.optString("error"))}"
+                )
             }
         }
         findViewById<MaterialButton>(R.id.btnRestartHome).setOnClickListener {
-            io.execute {
-                RootBridge.restartHome()
-                toastOnUi("已重载系统桌面与分享弹窗")
-            }
+            toast("正在重载，状态栏会闪一下，可能需要重新解锁")
+            io.execute { RootBridge.restartHome() }
         }
         tvDiagSummary.setOnClickListener {
             val intent = if (!Settings.canDrawOverlays(this)) {
@@ -156,14 +179,26 @@ class VaultActivity : AppCompatActivity() {
 
     override fun onStart() {
         super.onStart()
+        if (isFinishing) return
+        if (!uiReady) {
+            when {
+                UnlockActivity.sessionAuthenticated -> recreate()
+                gateOpened -> finishAndRemoveTask() // came back from the gate without passing it
+                else -> {
+                    gateOpened = true
+                    startActivity(Intent(this, UnlockActivity::class.java))
+                }
+            }
+            return
+        }
         if (firstStart) {
             firstStart = false
-            reloadAll()
+            reloadAll(UnlockActivity.takeStatus())
             return
         }
         // Coming back from an app: ask the framework directly instead of starting su + ART.
         when (isSlotUnlocked()) {
-            true -> refreshLists()
+            true -> if (SystemClock.elapsedRealtime() - listsLoadedAt > LISTS_FRESH_MS) refreshLists()
             false -> exitVault()
             null -> reloadAll()
         }
@@ -197,19 +232,23 @@ class VaultActivity : AppCompatActivity() {
         if (hostTabVisible) loadHostList()
     }
 
-    /** Full state: su + ART. Only for the first open, manual refresh and as a fallback. */
-    private fun reloadAll() {
+    /** Asking for the full state costs su + ART. `known` is what unlocking has just reported. */
+    private fun reloadAll(known: PrivStatus? = null) {
         io.execute {
-            val st = RootBridge.status(this)
+            val st = known ?: RootBridge.status(this)
             if (st.ok && (!st.ceUnlocked || !st.unlocked)) {
                 runOnUiThread { exitVault() }
                 return@execute
             }
             runOnUiThread { if (!isGone()) bindStatus(st) }
             loadLists()
-            if (st.ok && !hasRuntimePermissions()) {
-                RootBridge.grantPermissions()
-                runOnUiThread { if (!isGone()) bindStatus(st) }
+            if (st.ok && (!hasRuntimePermissions() || !RootBridge.isGranted(this))) {
+                RootBridge.grantPermissions(this)
+                runOnUiThread { if (!isGone()) bindOverlayState() }
+            }
+            pendingApk?.let { uri ->
+                pendingApk = null
+                runOnUiThread { if (!isGone()) installPickedApk(uri) }
             }
         }
     }
@@ -221,6 +260,7 @@ class VaultActivity : AppCompatActivity() {
     private fun loadLists() {
         val lists = RootBridge.listApps()
         if (!lists.ok) return
+        listsLoadedAt = SystemClock.elapsedRealtime()
         for (row in lists.vault) {
             labelOf(row)
             iconOf(row)
@@ -243,10 +283,14 @@ class VaultActivity : AppCompatActivity() {
             getSystemService(AlarmManager::class.java)?.canScheduleExactAlarms() == true
 
     private fun exitVault() {
+        UnlockActivity.endSession()
         labels.clear()
         icons.evictAll()
         finishAndRemoveTask()
-        Handler(Looper.getMainLooper()).postDelayed({ Process.killProcess(Process.myPid()) }, 250)
+        Handler(Looper.getMainLooper()).postDelayed({
+            // Not while the gate is open again: killing the process would take it away.
+            if (!UnlockActivity.isShowing) Process.killProcess(Process.myPid())
+        }, 250)
     }
 
     private fun bindStatus(st: PrivStatus) {
@@ -254,26 +298,32 @@ class VaultActivity : AppCompatActivity() {
             // Leave the policy form alone: these would be defaults, not the user's settings.
             tvHeaderStatus.text = "Slot ${st.hiddenUid} · 状态读取失败"
             tvHeaderStatus.setTextColor(0xFFF59E0B.toInt())
-            tvDiagSummary.text = "状态读取失败: ${st.error}"
+            tvDiagSummary.text = "状态读取失败: ${RootBridge.describe(st.error)}"
             return
         }
-        tvHeaderStatus.text = "Slot ${st.hiddenUid} · 活动态 · 共 ${st.appCount} 项"
+        shownStatus = st
+        val count = if (st.appCount >= 0) " · 共 ${st.appCount} 项" else ""
+        tvHeaderStatus.text = "Slot ${st.hiddenUid} · 活动态$count"
         tvHeaderStatus.setTextColor(0xFF2AC769.toInt())
-
-        val overlayOk = Settings.canDrawOverlays(this)
-        tvDiagSummary.text = buildString {
-            append("目标槽位: User ").append(st.hiddenUid).append('\n')
-            append("存储分区: 已挂载 (会话活动)\n")
-            append("视图过滤: ").append(if (st.nyazygiskOk) "运行中" else "未检测到").append('\n')
-            append("按键监听: ").append(if (st.watchRunning) "待命中 (零轮询 poll)" else "已关闭").append('\n')
-            append("拨号快捷呼出(悬浮窗): ").append(if (overlayOk) "已允许" else "未开启 · 点击此处配置")
-        }
+        bindOverlayState()
         swVolChord.isChecked = st.volChord
         swLockScreenOff.isChecked = st.lockScreenOff
         swCloak.isChecked = st.cloak
         etLockDelay.setText(st.lockDelaySec.toString())
         etSecretCode.setText(st.secretCode)
         settingsLoaded = true
+    }
+
+    private fun bindOverlayState() {
+        val st = shownStatus ?: return
+        val overlayOk = Settings.canDrawOverlays(this)
+        tvDiagSummary.text = buildString {
+            append("目标槽位: User ").append(st.hiddenUid).append('\n')
+            append("存储分区: 已挂载 (会话活动)\n")
+            append("视图过滤: ").append(if (st.nyazygiskOk) "运行中" else "未检测到").append('\n')
+            append("后台守护: ").append(if (st.watchRunning) "待命中 (零轮询)" else "已关闭").append('\n')
+            append("拨号快捷呼出(悬浮窗): ").append(if (overlayOk) "已允许" else "未开启 · 点击此处配置")
+        }
     }
 
     private fun <T> withAppInfo(row: AppRow, block: (ApplicationInfo) -> T): T? = try {
@@ -302,7 +352,7 @@ class VaultActivity : AppCompatActivity() {
         listVaultContainer.removeAllViews()
         if (cachedLists.vault.isEmpty()) {
             val empty = TextView(this).apply {
-                text = "Slot 11 容器内暂无第三方应用\n请切换到「部署/克隆」添加应用"
+                text = "容器内暂无第三方应用\n请切换到「部署/克隆」添加应用"
                 setTextColor(0xFF8B94A8.toInt())
                 setPadding(16, 48, 16, 48)
                 textAlignment = View.TEXT_ALIGNMENT_CENTER
@@ -318,7 +368,7 @@ class VaultActivity : AppCompatActivity() {
             v.findViewById<ImageView>(R.id.ivAppIcon).setImageDrawable(icons[row.pkg])
             v.findViewById<TextView>(R.id.tvAppLabel).text = label
             v.findViewById<TextView>(R.id.tvAppPkg).text =
-                if (row.inOtherSpace) "${row.pkg} · 双实例共存" else "${row.pkg} · 仅 Slot 11 存在"
+                if (row.inOtherSpace) "${row.pkg} · 双实例共存" else "${row.pkg} · 仅容器内存在"
 
             val btnLaunch = v.findViewById<MaterialButton>(R.id.btnItemPrimary)
             btnLaunch.text = "打开"
@@ -328,7 +378,7 @@ class VaultActivity : AppCompatActivity() {
             val btnMore = v.findViewById<MaterialButton>(R.id.btnItemMore)
             btnMore.setOnClickListener { anchor ->
                 val pop = PopupMenu(this, anchor)
-                pop.menu.add(0, 1, 0, "从 Slot 11 卸载")
+                pop.menu.add(0, 1, 0, "从容器卸载")
                 if (row.inOtherSpace) {
                     pop.menu.add(0, 2, 1, "清理主实例 (User 0) 副本")
                 }
@@ -407,7 +457,7 @@ class VaultActivity : AppCompatActivity() {
             val row = rows[position]
             h.boundPkg = row.pkg
             h.label.text = labels[row.pkg] ?: row.pkg
-            h.pkg.text = if (row.inOtherSpace) "${row.pkg} · 已在 Slot 11" else row.pkg
+            h.pkg.text = if (row.inOtherSpace) "${row.pkg} · 已在容器内" else row.pkg
             h.action.text = if (row.inOtherSpace) "已存在" else "克隆"
             h.action.isEnabled = !row.inOtherSpace
             h.action.setOnClickListener { cloneToSlot(row) }
@@ -427,10 +477,10 @@ class VaultActivity : AppCompatActivity() {
         io.execute {
             val r = RootBridge.installExisting(row.pkg)
             if (r.optBoolean("ok")) {
-                toastOnUi("已克隆至 Slot 11，可返回主列表打开")
+                toastOnUi("已克隆到容器，可返回主列表打开")
                 loadLists()
             } else {
-                toastOnUi("克隆失败: ${r.optString("out").ifEmpty { r.optString("error") }}")
+                toastOnUi("克隆失败: ${failure(r)}")
             }
         }
     }
@@ -440,20 +490,25 @@ class VaultActivity : AppCompatActivity() {
         io.execute {
             val r = RootBridge.launch(pkg)
             if (!r.optBoolean("ok")) {
-                toastOnUi("启动失败: ${r.optString("error")}")
+                toastOnUi("启动失败: ${failure(r)}")
             }
         }
     }
 
+    /** The package manager's own words if there are any, they name the actual reason. */
+    private fun failure(r: JSONObject): String =
+        r.optString("out").trim().lineSequence().lastOrNull().orEmpty()
+            .ifEmpty { RootBridge.describe(r.optString("error")) }
+
     private fun confirmUninstallVault(pkg: String, label: String) {
         AlertDialog.Builder(this)
-            .setTitle("从 Slot 11 卸载")
+            .setTitle("从容器卸载")
             .setMessage("确认从 User ${cachedLists.hiddenUid} 中卸载「$label」并清除该槽位下的应用数据？")
             .setNegativeButton("取消", null)
             .setPositiveButton("卸载") { _, _ ->
                 io.execute {
                     val r = RootBridge.uninstallVault(pkg)
-                    toastOnUi(if (r.optBoolean("ok")) "已从 Slot 11 卸载" else "卸载失败")
+                    toastOnUi(if (r.optBoolean("ok")) "已从容器卸载" else "卸载失败: ${failure(r)}")
                     loadLists()
                 }
             }.show()
@@ -462,12 +517,12 @@ class VaultActivity : AppCompatActivity() {
     private fun confirmUninstallHost(pkg: String, label: String) {
         AlertDialog.Builder(this)
             .setTitle("移除主实例副本 (谨慎操作)")
-            .setMessage("确认卸载 User 0 (主桌面) 的「$label」？\n\n注意：此操作不可撤销主实例数据，请务必先进入 Slot 11 确认登录与数据完好。")
+            .setMessage("确认卸载 User 0 (主桌面) 的「$label」？\n\n注意：此操作不可撤销主实例数据，请务必先在容器内打开它，确认登录与数据完好。")
             .setNegativeButton("取消", null)
             .setPositiveButton("确认移除主实例") { _, _ ->
                 io.execute {
                     val r = RootBridge.uninstallHost(pkg)
-                    toastOnUi(if (r.optBoolean("ok")) "主实例副本已移除" else "操作失败")
+                    toastOnUi(if (r.optBoolean("ok")) "主实例副本已移除" else "操作失败: ${failure(r)}")
                     loadLists()
                 }
             }.show()
@@ -487,7 +542,7 @@ class VaultActivity : AppCompatActivity() {
                     return@execute
                 }
                 val r = RootBridge.installApkPath(stage.absolutePath)
-                toastOnUi(if (r.optBoolean("ok")) "安装成功" else "安装失败: ${r.optString("out")}")
+                toastOnUi(if (r.optBoolean("ok")) "安装成功" else "安装失败: ${failure(r)}")
                 loadLists()
             } catch (t: Throwable) {
                 toastOnUi("安装异常: ${t.message}")
@@ -516,7 +571,7 @@ class VaultActivity : AppCompatActivity() {
             runOnUiThread {
                 if (isGone()) return@runOnUiThread
                 if (st.ok) bindStatus(st)
-                toast(if (st.ok) "策略已保存并生效" else "保存失败: ${st.error}")
+                toast(if (st.ok) "策略已保存并生效" else "保存失败: ${RootBridge.describe(st.error)}")
             }
         }
     }
@@ -525,9 +580,9 @@ class VaultActivity : AppCompatActivity() {
         btnLockAndExit.isEnabled = false
         toast("正在挂起并清理工作区...")
         io.execute {
-            val locked = RootBridge.lock()
+            val result = RootBridge.lock()
             runOnUiThread {
-                if (locked) {
+                if (result == LockResult.LOCKED || result == LockResult.GONE) {
                     stopService(Intent(this, SessionGuardService::class.java))
                     Toast.makeText(this, "工作区已挂起 · 状态已重置", Toast.LENGTH_SHORT).show()
                     exitVault()
