@@ -67,8 +67,8 @@ struct Config {
     bool vol_chord = true;
     bool lock_screen_off = true;
     int lock_delay_sec = 0;
-    std::string secret_code = "7748";
     std::string vault_pkg = "io.syscal.helper";
+    bool pre_130 = false; // written by a version that still had the dialer entry; never saved
 };
 
 class ScopedFileLock {
@@ -127,14 +127,6 @@ bool is_valid_pkg(const std::string& s) {
         if (!(std::isalnum(c) || c == '.' || c == '_')) return false;
     }
     return s.find('.') != std::string::npos;
-}
-
-bool is_valid_code(const std::string& s) {
-    if (s.size() < 3 || s.size() > 16) return false;
-    for (unsigned char c : s) {
-        if (!std::isdigit(c)) return false;
-    }
-    return true;
 }
 
 std::string self_bin_dir() {
@@ -371,12 +363,12 @@ bool save_config(const Config& c) {
                      "hidden_uid=%d\ncloak=%d\ncloak_home=%d\ncloak_resolver=%d\n"
                      "cloak_installer=%d\ncloak_systemui=%d\ncloak_seccenter=%d\n"
                      "vol_chord=%d\nlock_screen_off=%d\nlock_delay_sec=%d\n"
-                     "secret_code=%s\nvault_pkg=%s\n",
+                     "vault_pkg=%s\n",
                      c.hidden_uid, c.cloak ? 1 : 0, c.cloak_home ? 1 : 0,
                      c.cloak_resolver ? 1 : 0, c.cloak_installer ? 1 : 0,
                      c.cloak_systemui ? 1 : 0, c.cloak_seccenter ? 1 : 0,
                      c.vol_chord ? 1 : 0, c.lock_screen_off ? 1 : 0, c.lock_delay_sec,
-                     c.secret_code.c_str(), c.vault_pkg.c_str()) > 0;
+                     c.vault_pkg.c_str()) > 0;
     fchmod(fileno(out), 0600);
     // A full disk only shows up at close: never replace a good config with a truncated one.
     if (std::fclose(out) != 0 || !wrote) {
@@ -423,8 +415,8 @@ Config load_config(bool create_if_missing) {
             if (d < 0) d = 0;
             if (d > 3600) d = 3600;
             c.lock_delay_sec = d;
-        } else if (std::strcmp(k, "secret_code") == 0 && is_valid_code(v)) {
-            c.secret_code = v;
+        } else if (std::strcmp(k, "secret_code") == 0) {
+            c.pre_130 = true;
         } else if (std::strcmp(k, "vault_pkg") == 0 && is_valid_pkg(v)) {
             c.vault_pkg = v;
         }
@@ -636,7 +628,7 @@ std::vector<int> find_pkg_pids(const std::string& pkg, int min_uid = 10000) {
         cmdline[n] = '\0';
 
         // Match exact package process or "<pkg>:<proc>" sub-process, without using
-        // `am force-stop` (which sets FLAG_STOPPED and breaks SecretCodeReceiver).
+        // `am force-stop` (which sets FLAG_STOPPED).
         bool match = (std::strcmp(cmdline, pkg.c_str()) == 0) ||
                      (std::strncmp(cmdline, pkg.c_str(), pkg.size()) == 0 &&
                       cmdline[pkg.size()] == ':');
@@ -671,12 +663,9 @@ void ensure_vault_permissions(const Config& c) {
     run_capture({"pm", "grant", "--user", "0", c.vault_pkg.c_str(),
                  "android.permission.POST_NOTIFICATIONS", nullptr});
     const char* ops[] = {
-        "ACCESS_RESTRICTED_SETTINGS",
-        "SYSTEM_ALERT_WINDOW",
         "POST_NOTIFICATION",
         "SCHEDULE_EXACT_ALARM",
-        "10021",
-        "10008",
+        "10008", // HyperOS: autostart
     };
     for (const char* op : ops) {
         run_capture({"cmd", "appops", "set", "--user", "0", c.vault_pkg.c_str(),
@@ -684,6 +673,17 @@ void ensure_vault_permissions(const Config& c) {
     }
     std::string wl = "+" + c.vault_pkg;
     run_capture({"cmd", "deviceidle", "whitelist", wl.c_str(), nullptr});
+}
+
+// Up to 1.2.0 the gate could be opened from a dialer code, which needed the overlay permission and
+// HyperOS's "open from background" (10021). Nothing uses them any more, so hand them back, once.
+void drop_dialer_leftovers(const Config& c) {
+    if (!c.pre_130) return;
+    for (const char* op : {"SYSTEM_ALERT_WINDOW", "10021", "ACCESS_RESTRICTED_SETTINGS"}) {
+        run_capture({"cmd", "appops", "set", "--user", "0", c.vault_pkg.c_str(), op, "default",
+                     nullptr});
+    }
+    save_config(c); // without secret_code, which is what marks the old version
 }
 
 void stop_guard_service(const Config& c) {
@@ -799,14 +799,14 @@ int print_state(bool ok, const char* error, const Config& c, const SlotState& s,
         "\"cloak\":%s,\"cloak_home\":%s,\"cloak_resolver\":%s,\"cloak_installer\":%s,"
         "\"cloak_systemui\":%s,\"cloak_seccenter\":%s,"
         "\"vol_chord\":%s,\"lock_screen_off\":%s,\"lock_delay_sec\":%d,"
-        "\"secret_code\":%s,\"vault_pkg\":%s,"
+        "\"vault_pkg\":%s,"
         "\"watch_running\":%s,\"nyazygisk_ok\":%s%s}\n",
         js(ok), c.hidden_uid, js(exists),
         js(s.running), js(s.unlocked), js(s.quiet), js(s.ce_unlocked),
         js(c.cloak), js(c.cloak_home), js(c.cloak_resolver), js(c.cloak_installer),
         js(c.cloak_systemui), js(c.cloak_seccenter),
         js(c.vol_chord), js(c.lock_screen_off), c.lock_delay_sec,
-        json_escape(c.secret_code).c_str(), json_escape(c.vault_pkg).c_str(),
+        json_escape(c.vault_pkg).c_str(),
         js(is_watch_running()), js(nya_ok), extra.c_str());
     return ok ? 0 : 1;
 }
@@ -873,12 +873,13 @@ int cmd_boot_guard(const Config& c) {
 int cmd_open_vault(const Config& c) {
     std::string comp = c.vault_pkg + "/.UnlockActivity";
     int rc = 0;
-    // Short: a dialed code gets here from a broadcast, which has 10 s for everything.
+    // Starting it as root is not subject to Android's and HyperOS's background-start restrictions.
+    // Used by the WebUI, the action button and the status-bar gesture of the statusbar_dt2s module.
     std::string out = run_capture({"am", "start", "-n", comp.c_str(), "--user", "0",
                                    "-f", "0x14000000", nullptr},
                                   &rc, 4000);
     const bool ok = (rc == 0 && out.find("Error") == std::string::npos);
-    std::printf("{\"ok\":%s,\"match\":true,\"component\":%s}\n", js(ok),
+    std::printf("{\"ok\":%s,\"component\":%s}\n", js(ok),
                 json_escape(comp).c_str());
     return ok ? 0 : 1;
 }
@@ -1078,7 +1079,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: privctl <init|boot-guard|status|get-config|set-config|provision|"
                      "unlock|lock|open|launch|list-apps|install-existing|install-apk|"
-                     "uninstall-vault|uninstall-host|restart-home|sync-watch|dial|grant|"
+                     "uninstall-vault|uninstall-host|restart-home|sync-watch|grant|"
                      "create-slot|remove-slot>\n");
         return 2;
     }
@@ -1107,6 +1108,7 @@ int main(int argc, char** argv) {
             apply_slot_defaults(cfg.hidden_uid);
         }
         ensure_vault_permissions(cfg);
+        drop_dialer_leftovers(cfg);
         if (cfg.vol_chord || cfg.lock_screen_off) start_watch();
         else stop_watch();
         std::printf("{\"ok\":true}\n");
@@ -1117,15 +1119,6 @@ int main(int argc, char** argv) {
     }
     if (cmd == "status" || cmd == "get-config") {
         return print_status(cfg, query_slot(cfg));
-    }
-    if (cmd == "dial" && argc >= 3) {
-        // config.conf is the single source of truth for the dialer code. Opening the gate from here
-        // also avoids Android's and HyperOS's background-activity-start restrictions.
-        if (cfg.secret_code != argv[2]) {
-            std::printf("{\"ok\":true,\"match\":false}\n");
-            return 0;
-        }
-        return cmd_open_vault(cfg);
     }
     if (cmd == "grant") {
         ensure_vault_permissions(cfg);
@@ -1260,8 +1253,6 @@ int main(int argc, char** argv) {
                 if (d < 0) d = 0;
                 if (d > 3600) d = 3600;
                 cfg.lock_delay_sec = d;
-            } else if (k == "secret_code" && is_valid_code(v)) {
-                cfg.secret_code = v;
             } else if (k == "vault_pkg" && is_valid_pkg(v)) {
                 cfg.vault_pkg = v;
             }

@@ -140,15 +140,13 @@
     const chips = [
       `<span class="pill ${st.nyazygisk_ok ? 'pill-ok' : 'pill-warn'}">NyaZygisk: ${st.nyazygisk_ok ? '正常' : '异常'}</span>`,
       `<span class="pill ${st.cloak ? 'pill-ok' : 'pill-muted'}">视图过滤: ${st.cloak ? '开启' : '关闭'}</span>`,
-      `<span class="pill ${st.lock_screen_off ? 'pill-ok' : 'pill-muted'}">熄屏挂起: ${st.lock_screen_off ? st.lock_delay_sec + 's' : '关闭'}</span>`,
-      `<span class="pill pill-muted">代码: *#*#${esc(st.secret_code)}#*#*</span>`
+      `<span class="pill ${st.lock_screen_off ? 'pill-ok' : 'pill-muted'}">熄屏挂起: ${st.lock_screen_off ? st.lock_delay_sec + 's' : '关闭'}</span>`
     ];
     $('statusChips').innerHTML = chips.join('');
 
     $('swVolChord').checked = !!st.vol_chord;
     $('swLockScreen').checked = !!st.lock_screen_off;
     $('inputDelay').value = st.lock_delay_sec;
-    $('inputCode').value = st.secret_code;
     $('swCloak').checked = !!st.cloak;
     $('swCloakHome').checked = !!st.cloak_home;
     $('swCloakResolver').checked = !!st.cloak_resolver;
@@ -266,17 +264,11 @@
     toast(r.ok ? '剪贴板/分享/蓝牙隔离已固化' : '设置失败: ' + why(r));
   });
   $('btnSavePolicy').addEventListener('click', async () => {
-    const code = $('inputCode').value.trim();
-    if (!/^\d{3,16}$/.test(code)) {
-      toast('代码需为 3~16 位纯数字');
-      return;
-    }
     const delay = Math.max(0, Math.min(3600, parseInt($('inputDelay').value || '0', 10)));
     const args = [
       `vol_chord=${$('swVolChord').checked ? 1 : 0}`,
       `lock_screen_off=${$('swLockScreen').checked ? 1 : 0}`,
       `lock_delay_sec=${delay}`,
-      `secret_code=${code}`,
       `cloak=${$('swCloak').checked ? 1 : 0}`,
       `cloak_home=${$('swCloakHome').checked ? 1 : 0}`,
       `cloak_resolver=${$('swCloakResolver').checked ? 1 : 0}`,

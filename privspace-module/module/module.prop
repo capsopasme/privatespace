@@ -1,6 +1,6 @@
 id=privspace
 name=SysCal 容器引擎
-version=v1.2.0
-versionCode=120
+version=v1.3.0
+versionCode=130
 author=syscal
 description=HyperOS 3 独立槽位环境管理 · 物理组合键呼出 + NyaZygisk 视图过滤 + 熄屏自动挂起释放存储

@@ -17,7 +17,6 @@ data class PrivStatus(
     val volChord: Boolean,
     val lockScreenOff: Boolean,
     val lockDelaySec: Int,
-    val secretCode: String,
     val appCount: Int,
     val watchRunning: Boolean,
     val nyazygiskOk: Boolean,
@@ -61,38 +60,20 @@ object RootBridge {
     private const val T_INSTALL = 150L
 
     private const val PREFS = "syscal_prefs"
-    private const val KEY_CODE = "secret_code"
     private const val KEY_SLOT = "hidden_uid"
     private const val KEY_GRANTED = "granted_version"
     private val PKG_RE = Regex("^[A-Za-z0-9_.]+$")
-    private val CODE_RE = Regex("^[0-9]{3,16}$")
-
-    fun getSecretCode(context: Context): String {
-        return context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getString(KEY_CODE, "7748") ?: "7748"
-    }
-
-    fun saveSecretCode(context: Context, code: String) {
-        if (CODE_RE.matches(code)) {
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit()
-                .putString(KEY_CODE, code)
-                .apply()
-        }
-    }
 
     /** The slot's user id as of the last answer from privctl. Android assigns it, usually 10 or up. */
     fun getSlotId(context: Context): Int =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getInt(KEY_SLOT, 11)
 
-    /** The two HyperOS app-ops cannot be read back, so remember that they were set for this version. */
+    /** The HyperOS autostart app-op cannot be read back, so remember that it was set for this version. */
     fun isGranted(context: Context): Boolean =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getInt(KEY_GRANTED, 0) == BuildConfig.VERSION_CODE
 
     fun isValidPkg(pkg: String): Boolean = pkg.length in 3..160 && PKG_RE.matches(pkg) && pkg.contains('.')
-
-    fun isValidCode(code: String): Boolean = CODE_RE.matches(code)
 
     private fun shellQuote(arg: String): String = "'" + arg.replace("'", "'\\''") + "'"
 
@@ -159,10 +140,6 @@ object RootBridge {
         val (rc, out) = result
         val j = parseJson(out)
         val ok = rc == 0 && j.optBoolean("ok", false)
-        val code = j.optString("secret_code", getSecretCode(context))
-        if (ok && isValidCode(code)) {
-            saveSecretCode(context, code)
-        }
         val slot = j.optInt("hidden_uid", -1)
         if (slot > 0 && slot != getSlotId(context)) {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putInt(KEY_SLOT, slot).apply()
@@ -179,7 +156,6 @@ object RootBridge {
             volChord = j.optBoolean("vol_chord", true),
             lockScreenOff = j.optBoolean("lock_screen_off", true),
             lockDelaySec = j.optInt("lock_delay_sec", 0),
-            secretCode = code,
             appCount = j.optInt("app_count", -1), // -1: not counted
             watchRunning = j.optBoolean("watch_running", false),
             nyazygiskOk = j.optBoolean("nyazygisk_ok", false),
@@ -216,24 +192,13 @@ object RootBridge {
         else -> if (error.contains("denied", ignoreCase = true)) describe("su_failed") else error
     }
 
-    /**
-     * Checks a dialed code against config.conf and opens the gate as root when it matches.
-     * Null means that it did not happen: no root, no module, or the screen could not be started.
-     */
-    fun dial(code: String): Boolean? {
-        // Called from a broadcast receiver, which has 10 s for everything.
-        val j = parseJson(execCtl(listOf("dial", code), 6).second)
-        return when {
-            !j.has("match") -> null
-            !j.optBoolean("match") -> false
-            else -> if (j.optBoolean("ok")) true else null
-        }
-    }
-
     fun grantPermissions(context: Context) {
         if (execCtl(listOf("grant"), T_STATUS).first == 0) {
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putInt(KEY_GRANTED, BuildConfig.VERSION_CODE).apply()
+                .edit()
+                .putInt(KEY_GRANTED, BuildConfig.VERSION_CODE)
+                .remove("secret_code") // kept by versions up to 1.2.0
+                .apply()
         }
     }
 
@@ -291,18 +256,16 @@ object RootBridge {
         volChord: Boolean,
         lockScreenOff: Boolean,
         lockDelaySec: Int,
-        cloak: Boolean,
-        secretCode: String
+        cloak: Boolean
     ): PrivStatus {
         val d = lockDelaySec.coerceIn(0, 3600)
-        val args = mutableListOf(
+        val args = listOf(
             "set-config",
             "vol_chord=${if (volChord) 1 else 0}",
             "lock_screen_off=${if (lockScreenOff) 1 else 0}",
             "lock_delay_sec=$d",
             "cloak=${if (cloak) 1 else 0}" // per-process switches belong to the WebUI
         )
-        if (isValidCode(secretCode)) args += "secret_code=$secretCode"
         return parseStatus(context, execCtl(args, T_UNLOCK))
     }
 

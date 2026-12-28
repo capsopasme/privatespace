@@ -310,14 +310,30 @@ class Session(Base):
 
 
 class Config(Base):
-    def test_dial(self):
+    def test_open(self):
         self.slot()
-        self.assertEqual(self.ctl("dial", "4636")[0], {"ok": True, "match": False})
-        self.assertFalse(self.log())
-        self.assertEqual(self.ctl("dial", "7748")[0]["ok"], True)
+        self.assertEqual(self.ctl("open"), ({"ok": True, "component": "io.syscal.helper/.UnlockActivity"}, 0))
+        self.assertTrue(self.log("start -n io.syscal.helper/.UnlockActivity --user 0 -f 0x14000000"))
+        self.assertEqual(self.u("ce"), 0) # opening the gate unlocks nothing
         self.state({"start_fails": 1})
-        r, _ = self.ctl("dial", "7748")
-        self.assertEqual((r["ok"], r["match"]), (False, True))
+        self.assertEqual(self.ctl("open")[1], 1)
+
+    def test_leftovers_of_the_dialer_entry_are_dropped_once(self):
+        self.slot()
+        with open(CONF, "a") as f:
+            f.write("secret_code=7748\nvol_chord=0\nlock_screen_off=0\nlock_delay_sec=7\n")
+        self.ctl("init")
+        for op in ("SYSTEM_ALERT_WINDOW", "10021"):
+            self.assertEqual(len(self.log(f"appops set --user 0 io.syscal.helper {op} default")), 1)
+        with open(CONF) as f:
+            saved = f.read()
+        self.assertNotIn("secret_code", saved)
+        for line in ("hidden_uid=10", "vol_chord=0", "lock_screen_off=0", "lock_delay_sec=7"):
+            self.assertIn(line, saved.split("\n"))
+        self.ctl("init")
+        self.assertEqual(len(self.log("appops set --user 0 io.syscal.helper 10021")), 1)
+        self.assertFalse(self.log("SYSTEM_ALERT_WINDOW allow"))
+        self.assertNotIn("secret_code", self.ctl("status")[0])
 
     def test_dex_copy_follows_an_update_of_the_same_size(self):
         self.slot(opened=True)

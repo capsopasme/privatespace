@@ -75,7 +75,6 @@ class VaultActivity : AppCompatActivity() {
     private lateinit var swLockScreenOff: MaterialSwitch
     private lateinit var swCloak: MaterialSwitch
     private lateinit var etLockDelay: EditText
-    private lateinit var etSecretCode: EditText
 
     private lateinit var cachedLists: AppLists
     private var listsLoadedAt = 0L
@@ -83,7 +82,6 @@ class VaultActivity : AppCompatActivity() {
     private var hostRowsShown: List<AppRow>? = null // null until the clone tab has been opened
     private var hostTabVisible = false
     private var firstStart = true
-    private var shownStatus: PrivStatus? = null
     private var settingsLoaded = false
     private var uiReady = false
     private var gateOpened = false
@@ -128,7 +126,6 @@ class VaultActivity : AppCompatActivity() {
         swLockScreenOff = findViewById(R.id.swLockScreenOff)
         swCloak = findViewById(R.id.swCloak)
         etLockDelay = findViewById(R.id.etLockDelay)
-        etSecretCode = findViewById(R.id.etSecretCode)
 
         btnLockAndExit.setOnClickListener { lockAndExit() }
         findViewById<MaterialButton>(R.id.btnRefreshVault).setOnClickListener {
@@ -156,12 +153,9 @@ class VaultActivity : AppCompatActivity() {
             io.execute { RootBridge.restartHome() }
         }
         tvDiagSummary.setOnClickListener {
-            val intent = if (!Settings.canDrawOverlays(this)) {
-                Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
-            } else {
+            startActivity(
                 Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
-            }
-            startActivity(intent)
+            )
         }
 
         navVault.setOnClickListener { selectTab(0) }
@@ -244,7 +238,6 @@ class VaultActivity : AppCompatActivity() {
             loadLists()
             if (st.ok && (!hasRuntimePermissions() || !RootBridge.isGranted(this))) {
                 RootBridge.grantPermissions(this)
-                runOnUiThread { if (!isGone()) bindOverlayState() }
             }
             pendingApk?.let { uri ->
                 pendingApk = null
@@ -279,8 +272,7 @@ class VaultActivity : AppCompatActivity() {
 
     // Lost after reinstalling the app, or never granted if it was installed after the module.
     private fun hasRuntimePermissions(): Boolean =
-        Settings.canDrawOverlays(this) &&
-            getSystemService(AlarmManager::class.java)?.canScheduleExactAlarms() == true
+        getSystemService(AlarmManager::class.java)?.canScheduleExactAlarms() == true
 
     private fun exitVault() {
         UnlockActivity.endSession()
@@ -301,28 +293,23 @@ class VaultActivity : AppCompatActivity() {
             tvDiagSummary.text = "状态读取失败: ${RootBridge.describe(st.error)}"
             return
         }
-        shownStatus = st
         val count = if (st.appCount >= 0) " · 共 ${st.appCount} 项" else ""
         tvHeaderStatus.text = "Slot ${st.hiddenUid} · 活动态$count"
         tvHeaderStatus.setTextColor(0xFF2AC769.toInt())
-        bindOverlayState()
+        bindDiagnostics(st)
         swVolChord.isChecked = st.volChord
         swLockScreenOff.isChecked = st.lockScreenOff
         swCloak.isChecked = st.cloak
         etLockDelay.setText(st.lockDelaySec.toString())
-        etSecretCode.setText(st.secretCode)
         settingsLoaded = true
     }
 
-    private fun bindOverlayState() {
-        val st = shownStatus ?: return
-        val overlayOk = Settings.canDrawOverlays(this)
+    private fun bindDiagnostics(st: PrivStatus) {
         tvDiagSummary.text = buildString {
             append("目标槽位: User ").append(st.hiddenUid).append('\n')
             append("存储分区: 已挂载 (会话活动)\n")
             append("视图过滤: ").append(if (st.nyazygiskOk) "运行中" else "未检测到").append('\n')
-            append("后台守护: ").append(if (st.watchRunning) "待命中 (零轮询)" else "已关闭").append('\n')
-            append("拨号快捷呼出(悬浮窗): ").append(if (overlayOk) "已允许" else "未开启 · 点击此处配置")
+            append("后台守护: ").append(if (st.watchRunning) "待命中 (零轮询)" else "已关闭")
         }
     }
 
@@ -557,17 +544,12 @@ class VaultActivity : AppCompatActivity() {
             toast("尚未读取到当前配置，请先刷新")
             return
         }
-        val code = etSecretCode.text.toString().trim()
-        if (!RootBridge.isValidCode(code)) {
-            toast("拨号代码需为 3~16 位数字")
-            return
-        }
         val delay = etLockDelay.text.toString().trim().toIntOrNull()?.coerceIn(0, 3600) ?: 0
         val volChord = swVolChord.isChecked
         val lockScreenOff = swLockScreenOff.isChecked
         val cloak = swCloak.isChecked
         io.execute {
-            val st = RootBridge.saveSettings(this, volChord, lockScreenOff, delay, cloak, code)
+            val st = RootBridge.saveSettings(this, volChord, lockScreenOff, delay, cloak)
             runOnUiThread {
                 if (isGone()) return@runOnUiThread
                 if (st.ok) bindStatus(st)

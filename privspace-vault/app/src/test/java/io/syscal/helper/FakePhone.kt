@@ -20,7 +20,7 @@ object FakePhone {
     val app: Context get() = RuntimeEnvironment.getApplication()
 
     const val OPEN = """{"ok":true,"hidden_uid":10,"user_exists":true,"running":true,"unlocked":true,""" +
-        """"quiet_mode":false,"ce_unlocked":true,"lock_screen_off":true,"lock_delay_sec":0,"secret_code":"7748"}"""
+        """"quiet_mode":false,"ce_unlocked":true,"lock_screen_off":true,"lock_delay_sec":0}"""
     const val LOCKED = """{"ok":true,"hidden_uid":10,"ce_unlocked":false}"""
     const val LISTS = """{"ok":true,"hidden_uid":10,"vault":[],"host":[]}"""
 

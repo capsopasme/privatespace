@@ -220,25 +220,6 @@
                         android:paddingHorizontal="10dp"
                         android:textColor="#EEF1F7" />
 
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="10dp"
-                        android:text="拨号快捷代码 (*#*#代码#*#*)"
-                        android:textColor="#8B94A8"
-                        android:textSize="12sp" />
-
-                    <EditText
-                        android:id="@+id/etSecretCode"
-                        android:layout_width="match_parent"
-                        android:layout_height="42dp"
-                        android:layout_marginTop="4dp"
-                        android:background="#0E1015"
-                        android:inputType="number"
-                        android:maxLength="16"
-                        android:paddingHorizontal="10dp"
-                        android:textColor="#EEF1F7" />
-
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btnSaveSettings"
                         android:layout_width="match_parent"

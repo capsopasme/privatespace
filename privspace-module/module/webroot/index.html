@@ -45,6 +45,7 @@
           <div class="row-text">
             <div class="row-title">音量键同时长按呼出 (Vol+ / Vol-)</div>
             <div class="muted">仅内核按键阻塞监听，息屏不触发，零唤醒</div>
+            <div class="muted">另一个入口：按住状态栏右上角 3.5 秒，由「状态栏手势」模块 v2.5.0+ 提供</div>
           </div>
           <label class="switch">
             <input type="checkbox" id="swVolChord" />
@@ -63,15 +64,9 @@
           </label>
         </div>
 
-        <div class="grid-2 field-gap">
-          <div class="field">
-            <label>灭屏延迟挂起 (秒)</label>
-            <input type="number" id="inputDelay" min="0" max="3600" class="mono-input" />
-          </div>
-          <div class="field">
-            <label>拨号快捷代码 (*#*#代码#*#*)</label>
-            <input type="text" id="inputCode" maxlength="16" class="mono-input" />
-          </div>
+        <div class="field field-gap">
+          <label>灭屏延迟挂起 (秒)</label>
+          <input type="number" id="inputDelay" min="0" max="3600" class="mono-input" />
         </div>
 
         <div class="action-row">
